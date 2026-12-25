@@ -36,6 +36,16 @@ cranelift-jit = { version = "0.131", optional = true }
 cranelift-module = { version = "0.131", optional = true }
 cranelift-native = { version = "0.131", optional = true }
 fst-writer = "0.3"
+# Optional GPU regression backend (`--features gpu`). Compute-only: no window
+# or surface is ever created, so no windowing feature is pulled in.
+wgpu = { version = "31", optional = true, default-features = false, features = [
+    "std",
+    "metal",
+    "vulkan",
+    "wgsl",
+] }
+bytemuck = { version = "1", optional = true, features = ["derive"] }
+pollster = { version = "0.4", optional = true }
 # Checkpoint files (`$save`, `--save-at`). Same version xezim-core compresses
 # artifacts with, so no second copy is built.
 zstd = "0.14"
@@ -63,6 +73,9 @@ corosensei = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 serde_json = "1"
+# WGSL parse check for the device interpreter: a shader syntax error must fail
+# a test with a line number, not a panic inside wgpu validation.
+naga = { version = "31", features = ["wgsl-in"] }
 # `tests/gates/fst_roundtrip.rs` DECODES the FST dumps this crate writes, to
 # check var types, widths, aliases, values and the trailer's end_time. An FST
 # is block-compressed, so byte-level assertions cannot see any of that — and
@@ -80,6 +93,9 @@ opcode-census = []
 # resolution points that can plausibly reach one).
 elide-audit = []
 jit = ["dep:cranelift", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native", "xezim-core/native-layout"]
+# Optional wgpu compute backend for batch regression runs. Off by default so a
+# plain build never requires a graphics driver or the wgpu dependency tree.
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster"]
 
 [[bin]]
 name = "xezim"

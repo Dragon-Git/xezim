@@ -2254,6 +2254,47 @@ pub fn lower_two_state(
     signal_real: &[bool],
     array_first_id: &HashMap<Arc<str>, (usize, i64, i64)>,
 ) -> Option<TwoStateBlock> {
+    lower_two_state_impl(
+        cb,
+        signal_widths,
+        signal_signed,
+        signal_real,
+        array_first_id,
+        true,
+    )
+}
+
+/// Same lowering, but with adjacent-pair fusion disabled.
+///
+/// The GPU backend encodes this stream into its own fixed-width instruction
+/// records, so it wants the primitive opcodes: expanding a fused pair on the
+/// device would add work, and every fused opcode it does not encode would
+/// otherwise reject an otherwise-admissible block.
+pub fn lower_two_state_unfused(
+    cb: &CompiledBlock,
+    signal_widths: &[u32],
+    signal_signed: &[bool],
+    signal_real: &[bool],
+    array_first_id: &HashMap<Arc<str>, (usize, i64, i64)>,
+) -> Option<TwoStateBlock> {
+    lower_two_state_impl(
+        cb,
+        signal_widths,
+        signal_signed,
+        signal_real,
+        array_first_id,
+        false,
+    )
+}
+
+fn lower_two_state_impl(
+    cb: &CompiledBlock,
+    signal_widths: &[u32],
+    signal_signed: &[bool],
+    signal_real: &[bool],
+    array_first_id: &HashMap<Arc<str>, (usize, i64, i64)>,
+    fuse: bool,
+) -> Option<TwoStateBlock> {
     // Constant-index array stores fold to stores on the element signal for
     // the lowering only (see `fold_const_regs_masked`); the copy is 1:1 with
     // the original, so every stream index below still names the same
@@ -6112,7 +6153,15 @@ pub fn lower_two_state(
     if !has_wait {
         // Fusion re-indexes the stream; a wait-bearing stream keeps its
         // four-state index map exact instead.
-        fuse_ts_pairs(&mut out);
+        //
+        // The GPU backend lowerer asks for the UNFUSED stream: a fused pair is
+        // a whole-block-local optimisation for the CPU dispatch loop, and
+        // expanding it on the device would cost more than the interpreter's
+        // saved dispatch. Keeping the primitives also keeps the device opcode
+        // set (and therefore its differential tests) small.
+        if fuse {
+            fuse_ts_pairs(&mut out);
+        }
     }
     // Loop back-edges poll Ctrl-C (see `TsInsn::JmpPoll`). In place, so no
     // index moves; nothing after this point re-reads branch targets.
