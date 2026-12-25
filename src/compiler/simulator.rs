@@ -1026,6 +1026,8 @@ mod coverage_option_access;
 mod coverage_with_warning;
 mod dpi_imports;
 mod edges;
+#[cfg(feature = "gpu")]
+mod gpu_extract;
 mod enum_receivers;
 mod event_waiters;
 mod event_loop;

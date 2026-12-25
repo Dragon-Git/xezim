@@ -21,6 +21,13 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
   (§7.4.6). The constraint solver uses each object's class parameters to
   resolve multidimensional array indices such as `a[0][N-1]` (§8.25, §18.4).
 
+- The optional wgpu batch-regression backend runs independent two-state RTL lanes on the GPU.
+  Its wide-signal path stores multi-word vectors up to 1024 bits and supports concatenation,
+  replication, bitwise operations, slices, range fills, register-source slice stores, wide
+  nonblocking updates, case jump tables, dynamic bit/part selects and stores, and fixed-array
+  element reads, writes and nonblocking updates. Nonblocking commits keep an explicit pending-bit
+mask so slice updates do not overwrite blocking assignments to the unassigned bits.
+
 - **Performance** — Bytecode handles more class struct copies, indexed packed fields, dynamic
   array allocation, queue appends and package array accesses. Compiled
   `foreach` respects descending class array bounds (§12.7.3). Scalar

@@ -510,6 +510,14 @@ pub static ENV_VARS: &[(&str, &str)] = &[
         "Bytecode: enable provably-unsigned sign-scrub elision (0/1)",
     ),
     (
+        "XEZIM_GPU_PERF_SAMPLES",
+        "GPU performance harness: number of measured samples per workload (default 5, minimum 1)",
+    ),
+    (
+        "XEZIM_GPU_PERF_SCALE",
+        "GPU performance harness: workload cycle/lane scale factor (default 1.0)",
+    ),
+    (
         "XEZIM_GIT_DATE",
         "Build metadata: git date baked into --version (build-time)",
     ),

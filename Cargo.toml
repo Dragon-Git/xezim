@@ -36,6 +36,18 @@ cranelift-jit = { version = "0.131", optional = true }
 cranelift-module = { version = "0.131", optional = true }
 cranelift-native = { version = "0.131", optional = true }
 fst-writer = "0.3"
+# Optional GPU regression backend (`--features gpu`). Compute-only: no window
+# or surface is ever created, so no windowing feature is pulled in.
+wgpu = { version = "31", optional = true, default-features = false, features = [
+    "std",
+    "metal",
+    "vulkan",
+    "wgsl",
+] }
+bytemuck = { version = "1", optional = true, features = ["derive"] }
+pollster = { version = "0.4", optional = true }
+# WGSL parse check for the device interpreter; enabled only with `gpu`.
+naga = { version = "31", optional = true, features = ["wgsl-in"] }
 # Checkpoint files (`$save`, `--save-at`). Same version xezim-core compresses
 # artifacts with, so no second copy is built.
 zstd = "0.14"
@@ -80,6 +92,9 @@ opcode-census = []
 # resolution points that can plausibly reach one).
 elide-audit = []
 jit = ["dep:cranelift", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native", "xezim-core/native-layout"]
+# Optional wgpu compute backend for batch regression runs. Off by default so a
+# plain build never requires a graphics driver or the wgpu dependency tree.
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster", "dep:naga"]
 
 # Only the regression group requires a Cargo feature. The CLI is opt-in.
 vhdl-tests = []
@@ -97,6 +112,10 @@ path = "src/main.rs"
 name = "xezim-bench"
 path = "src/bin/bench.rs"
 test = false
+
+[[example]]
+name = "sv_check"
+required-features = ["gpu"]
 
 [lib]
 name = "xezim"
