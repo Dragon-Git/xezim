@@ -1,0 +1,2416 @@
+// Device-side interpreter for the optional wgpu regression backend (private
+// memory placement).
+//
+// One invocation owns one independent regression lane: its own architectural
+// state, register window, NBA queue and status. Lanes never share writable
+// state, so no atomics, barriers or workgroup cooperation are involved and
+// results cannot depend on scheduling order.
+//
+// The per-cycle schedule is the synthesizable subset's contract:
+//   1. in legacy mode, every clocked block once; in event mode, only blocks
+//      whose clock or asynchronous reset edge fired (or whose reset is active
+//      at global cycle zero);
+//   2. commit the NBA queue in program order;
+//   3. re-evaluate combinational blocks until no signal changes.
+// A lane that does not settle within `max_settle` passes is a fault, never an
+// accepted intermediate value.
+
+struct Params {
+    n_lanes: u32,
+    n_cycles: u32,
+    n_blocks: u32,
+    n_insns: u32,
+    n_regs: u32,
+    n_sigs: u32,
+    nba_cap: u32,
+    max_settle: u32,
+    n_clocked: u32,
+    base_cycle: u32,
+    sig_stride: u32,
+    reg_words: u32,
+    mem_stride: u32,
+    n_commands: u32,
+    n_checks: u32,
+    // Runtime-only dispatch flag; the field keeps the uniform record layout
+    // aligned with the Memory kernel on both placements.
+    four_state: u32,
+    event_mode: u32,
+};
+
+@group(0) @binding(0) var<uniform> P: Params;
+// INSN_WORDS words per record: op, f0..f4.
+@group(0) @binding(1) var<storage, read> insns: array<u32>;
+// Six words per block: start, len, kind, clock_sig, edge, reset event.
+@group(0) @binding(2) var<storage, read> blocks: array<u32>;
+// Architectural state, lane-major signal word image.
+@group(0) @binding(3) var<storage, read_write> sigs: array<u32>;
+// Block-local narrow registers, lane-major.
+@group(0) @binding(4) var<storage, read_write> regs: array<u32>;
+// Per-lane NBA queue; entry stride depends on the program (see entry_words).
+@group(0) @binding(5) var<storage, read_write> nba: array<u32>;
+// Per-lane outcome: status, fault instruction index, elapsed cycles.
+@group(0) @binding(6) var<storage, read_write> lane_info: array<u32>;
+// Wide register bank, lane-major word image (binding 7).
+@group(0) @binding(7) var<storage, read_write> wregs: array<u32>;
+// Per-signal metadata: sig_meta[sig*2] = word offset, sig_meta[sig*2+1] = word count.
+@group(0) @binding(8) var<storage, read> sig_meta: array<u32>;
+// Wide constant pool, little-endian u32 words referenced by WConst.
+@group(0) @binding(9) var<storage, read> const_pool: array<u32>;
+// Case-jump table pool: block-local PCs referenced by CaseJmp/CaseMaskJmp.
+@group(0) @binding(10) var<storage, read> jump_pool: array<u32>;
+// Element descriptor pool: four-word records [first, lo, hi, mask].
+@group(0) @binding(11) var<storage, read> elem_pool: array<u32>;
+// Packed RAM programs are rejected on Private placement; these bindings keep
+// the two pipelines on the same bind-group ABI.
+@group(0) @binding(12) var<storage, read> mem_meta: array<u32>;
+@group(0) @binding(13) var<storage, read_write> rams: array<u32>;
+// Six-word Poke/Check records: kind, cycle, signal, word, value/expected, mask.
+@group(0) @binding(14) var<storage, read> commands: array<u32>;
+// Per-lane checker failures: one count word followed by six-word records.
+@group(0) @binding(15) var<storage, read_write> failures: array<u32>;
+// Four-state mask mirrors share the bind-group ABI with the Memory kernel.
+// Non-RAM four-state Private lanes keep register/wide/NBA masks in private
+// thread storage; only the signal mask plane is copied back to the host.
+@group(0) @binding(16) var<storage, read_write> sigs_xz: array<u32>;
+@group(0) @binding(17) var<storage, read_write> regs_xz: array<u32>;
+@group(0) @binding(18) var<storage, read_write> rams_xz: array<u32>;
+@group(0) @binding(19) var<storage, read_write> nba_xz: array<u32>;
+@group(0) @binding(20) var<storage, read_write> wregs_xz: array<u32>;
+// Per-lane previous LSB bitmap for clock/reset event detection.
+@group(0) @binding(21) var<storage, read_write> edge_state: array<u32>;
+
+const CMD_POKE: u32 = 0u;
+const CMD_CHECK: u32 = 1u;
+
+const OP_HALT: u32 = 0u;
+const OP_CONST: u32 = 1u;
+const OP_LOADSIG: u32 = 2u;
+const OP_SIGBIT: u32 = 3u;
+const OP_SIGRANGE: u32 = 4u;
+const OP_BIT: u32 = 5u;
+const OP_RANGE: u32 = 6u;
+const OP_XOR: u32 = 7u;
+const OP_AND: u32 = 8u;
+const OP_OR: u32 = 9u;
+const OP_NOT: u32 = 10u;
+const OP_XORC: u32 = 11u;
+const OP_EQC: u32 = 12u;
+const OP_ADD: u32 = 13u;
+const OP_SUB: u32 = 14u;
+const OP_MUL: u32 = 15u;
+const OP_MOD: u32 = 16u;
+const OP_DIV: u32 = 17u;
+const OP_NEGATE: u32 = 18u;
+const OP_MASK: u32 = 19u;
+const OP_SHL: u32 = 20u;
+const OP_SHR: u32 = 21u;
+const OP_ASHR: u32 = 22u;
+const OP_EQ: u32 = 23u;
+const OP_NEQ: u32 = 24u;
+const OP_LT: u32 = 25u;
+const OP_LEQ: u32 = 26u;
+const OP_GT: u32 = 27u;
+const OP_GEQ: u32 = 28u;
+const OP_CMPS: u32 = 29u;
+const OP_SEL: u32 = 30u;
+const OP_LOGNOT: u32 = 31u;
+const OP_LOGAND: u32 = 32u;
+const OP_LOGOR: u32 = 33u;
+const OP_REDOR: u32 = 34u;
+const OP_REDAND: u32 = 35u;
+const OP_REDXOR: u32 = 36u;
+const OP_CONCAT2: u32 = 37u;
+const OP_STORE: u32 = 38u;
+const OP_STORENBA: u32 = 39u;
+const OP_CONSTNBA: u32 = 40u;
+const OP_RANGESTORE: u32 = 41u;
+const OP_RANGESTORENBA: u32 = 42u;
+const OP_BRFALSE: u32 = 43u;
+const OP_BRNZ: u32 = 44u;
+const OP_BRSIGFALSE: u32 = 45u;
+const OP_JMP: u32 = 46u;
+const OP_NOP: u32 = 47u;
+const OP_WLOADSIG: u32 = 48u;
+const OP_WCONST: u32 = 49u;
+const OP_WXOR: u32 = 50u;
+const OP_WAND: u32 = 51u;
+const OP_WOR: u32 = 52u;
+const OP_WNOT: u32 = 53u;
+const OP_WSEL: u32 = 54u;
+const OP_WCONCATPART: u32 = 55u;
+const OP_WMASK: u32 = 56u;
+const OP_WSIGRANGE: u32 = 57u;
+const OP_WREPL: u32 = 58u;
+const OP_WSTORE: u32 = 59u;
+const OP_WSTORENBA: u32 = 60u;
+const OP_WRANGESTORE: u32 = 61u;
+const OP_WRANGESTORENBA: u32 = 62u;
+const OP_WREDOR: u32 = 63u;
+const OP_WREDAND: u32 = 64u;
+const OP_WRANGEFROMW: u32 = 65u;
+const OP_WBITFROMW: u32 = 66u;
+const OP_WFROMN: u32 = 67u;
+const OP_NFROMW: u32 = 68u;
+const OP_WCOPY: u32 = 69u;
+const OP_CASEJMP: u32 = 70u;
+const OP_CASEMASKJMP: u32 = 71u;
+const OP_BITDYN: u32 = 72u;
+const OP_RANGESELW: u32 = 73u;
+const OP_SIGRANGEDYN: u32 = 74u;
+const OP_BITSTOREDYN: u32 = 75u;
+const OP_RANGESTOREDYN: u32 = 76u;
+const OP_RANGESTORENBADYN: u32 = 77u;
+const OP_ELEMLOAD: u32 = 78u;
+const OP_ELEMSTORE: u32 = 79u;
+const OP_ELEMSTORENBA: u32 = 80u;
+const OP_ELEMSTORENBAFROMSIG: u32 = 81u;
+const OP_NBAFROMELEM: u32 = 82u;
+const OP_WRANGE: u32 = 83u;
+const OP_WASHR: u32 = 84u;
+const OP_RANGEFILLW: u32 = 85u;
+const OP_RANGEFILLNBAW: u32 = 86u;
+const OP_RANGESTOREW: u32 = 87u;
+const OP_RANGESTORENBAW: u32 = 88u;
+const OP_DIVS: u32 = 89u;
+const OP_WELEMLOAD: u32 = 90u;
+const OP_WELEMSTORE: u32 = 91u;
+const OP_WELEMSTORENBA: u32 = 92u;
+const OP_WNBAFROMELEM: u32 = 93u;
+const OP_SIGBITWIDE: u32 = 94u;
+const OP_SIGRANGEWIDE: u32 = 95u;
+const OP_WADD64: u32 = 96u;
+const OP_WSUB64: u32 = 97u;
+const OP_WCMP64: u32 = 98u;
+const OP_WNEG64: u32 = 99u;
+
+const ST_OK: u32 = 0u;
+const ST_FAULT: u32 = 1u;
+const ST_SETTLE: u32 = 2u;
+const ST_NBA_OVERFLOW: u32 = 3u;
+const ST_DIVERGED: u32 = 4u;
+
+// Private state bounds. The driver refuses a program that needs more, so these
+// are admission limits, not silent truncation points. They also bound the
+// fixed per-invocation thread storage the Metal entry point can keep resident.
+const MAX_SIGS: u32 = 512u;
+const MAX_REGS: u32 = 512u;
+const MAX_SIG_WORDS: u32 = 1024u;
+const MAX_WREG_WORDS: u32 = 256u;
+const MAX_NBA_WORDS: u32 = 512u;
+
+// Per-invocation execution state.
+var<private> S: array<u32, MAX_SIG_WORDS>;
+var<private> R: array<u32, MAX_REGS>;
+var<private> W: array<u32, MAX_WREG_WORDS>;
+var<private> NBA: array<u32, MAX_NBA_WORDS>;
+var<private> SX: array<u32, MAX_SIG_WORDS>;
+var<private> RX: array<u32, MAX_REGS>;
+var<private> WX: array<u32, MAX_WREG_WORDS>;
+var<private> NBAX: array<u32, MAX_NBA_WORDS>;
+var<private> lane: u32;
+var<private> changed: u32;
+var<private> nba_len: u32;
+var<private> overflow: u32;
+var<private> fault_pc: u32;
+var<private> fail_n: u32;
+
+fn entry_words() -> u32 {
+    return select(3u, 1u + 2u * P.reg_words, P.reg_words > 0u);
+}
+fn nba_mask_base(base: u32) -> u32 {
+    let value_words = select(1u, P.reg_words, P.reg_words > 0u);
+    return base + 1u + value_words;
+}
+fn sig_off(sig: u32) -> u32 { return sig_meta[sig * 2u]; }
+fn sig_w(sig: u32) -> u32 { return sig_meta[sig * 2u + 1u]; }
+fn w_off(r: u32) -> u32 { return r * P.reg_words; }
+fn failure_stride() -> u32 { return 1u + P.n_checks * 6u; }
+
+// ---- Unknown-mask (X/Z) plane accessors ------------------------------------
+// Every mask accessor is a zero no-op on the two-state path. Register,
+// wide-bank and NBA masks remain in private storage on this placement; only
+// SX is mirrored back to the signal mask buffer after dispatch.
+fn four() -> u32 { return P.four_state; }
+fn sxget(i: u32) -> u32 {
+    if (four() == 0u) { return 0u; }
+    return SX[i];
+}
+fn sxset(i: u32, v: u32) {
+    if (four() != 0u) { SX[i] = v; }
+}
+fn rxget(i: u32) -> u32 {
+    if (four() == 0u) { return 0u; }
+    return RX[i];
+}
+fn rxset(i: u32, v: u32) {
+    if (four() != 0u) { RX[i] = v; }
+}
+fn wxget(r: u32, word: u32) -> u32 {
+    if (four() == 0u) { return 0u; }
+    return WX[w_off(r) + word];
+}
+fn wxset(r: u32, word: u32, v: u32) {
+    if (four() != 0u) { WX[w_off(r) + word] = v; }
+}
+fn wget(r: u32, word: u32) -> u32 {
+    return W[w_off(r) + word];
+}
+fn wset(r: u32, word: u32, v: u32) {
+    W[w_off(r) + word] = v;
+}
+fn nxget(i: u32) -> u32 {
+    if (four() == 0u) { return 0u; }
+    return NBAX[i];
+}
+fn nxset(i: u32, v: u32) {
+    if (four() != 0u) { NBAX[i] = v; }
+}
+
+// ---- Per-block clock/reset event scheduling -------------------------------
+const EVENT_RESET_SIG_MASK: u32 = 0xffffu;
+const EVENT_RESET_EDGE_SHIFT: u32 = 16u;
+const RESET_EDGE_POSEDGE: u32 = 1u;
+const RESET_EDGE_NEGEDGE: u32 = 2u;
+const RESET_EDGE_ANY: u32 = 3u;
+
+fn edge_stride() -> u32 { return (P.n_sigs + 31u) / 32u; }
+fn edge_lane_base() -> u32 { return lane * edge_stride() * 2u; }
+fn edge_bit(sig: u32, unknown: bool) -> bool {
+    let word = sig >> 5u;
+    let bit = sig & 31u;
+    let plane = select(0u, edge_stride(), unknown);
+    let base = edge_lane_base() + plane;
+    return (edge_state[base + word] & (1u << bit)) != 0u;
+}
+fn set_edge_bit(sig: u32, unknown: bool, value: bool) {
+    let word = sig >> 5u;
+    let bit = sig & 31u;
+    let plane = select(0u, edge_stride(), unknown);
+    let base = edge_lane_base() + plane;
+    let mask = 1u << bit;
+    if (value) {
+        edge_state[base + word] = edge_state[base + word] | mask;
+    } else {
+        edge_state[base + word] = edge_state[base + word] & ~mask;
+    }
+}
+fn scalar_known(sig: u32) -> bool {
+    if (sig == 0xffffffffu) { return false; }
+    return sxget(sig_off(sig)) == 0u;
+}
+fn scalar_high(sig: u32) -> bool {
+    return (S[sig_off(sig)] & 1u) != 0u;
+}
+fn block_event_fires(k: u32, cycle: u32) -> bool {
+    let base = k * 6u;
+    let clock_sig = blocks[base + 3u];
+    let clock_edge = blocks[base + 4u];
+    let event = blocks[base + 5u];
+    var fires = false;
+
+    if (scalar_known(clock_sig)) {
+        let current = scalar_high(clock_sig);
+        let previous = edge_bit(clock_sig, false);
+        let previous_unknown = edge_bit(clock_sig, true);
+        if (clock_edge == 1u) {
+            fires = fires || (current && (!previous || previous_unknown));
+        } else if (clock_edge == 2u) {
+            fires = fires || (!current && (previous || previous_unknown));
+        }
+    }
+
+    if (event != 0u) {
+        let reset_sig = event & EVENT_RESET_SIG_MASK;
+        let reset_edge = (event >> EVENT_RESET_EDGE_SHIFT) & 3u;
+        if (scalar_known(reset_sig)) {
+            let current = scalar_high(reset_sig);
+            let previous = edge_bit(reset_sig, false);
+            let previous_unknown = edge_bit(reset_sig, true);
+            if (reset_edge == RESET_EDGE_POSEDGE) {
+                fires = fires || (current && (!previous || previous_unknown));
+                if (cycle == 0u) { fires = fires || current; }
+            } else if (reset_edge == RESET_EDGE_NEGEDGE) {
+                fires = fires || (!current && (previous || previous_unknown));
+                if (cycle == 0u) { fires = fires || !current; }
+            } else if (reset_edge == RESET_EDGE_ANY) {
+                fires = fires || (previous_unknown || (previous != current));
+            }
+        }
+    }
+    return fires;
+}
+fn update_monitored_edge(sig: u32) {
+    if (sig == 0xffffffffu) { return; }
+    if (scalar_known(sig)) {
+        set_edge_bit(sig, true, false);
+        set_edge_bit(sig, false, scalar_high(sig));
+    } else {
+        set_edge_bit(sig, true, true);
+    }
+}
+fn update_block_edges(k: u32) {
+    let base = k * 6u;
+    let clock_sig = blocks[base + 3u];
+    let event = blocks[base + 5u];
+    update_monitored_edge(clock_sig);
+    if (event != 0u) {
+        let reset_sig = event & EVENT_RESET_SIG_MASK;
+        update_monitored_edge(reset_sig);
+    }
+}
+
+// Kleene unknown-mask rules, mirrored from `refcpu.rs` / `ts_x.rs`. Each pair
+// is (value plane, unknown-mask plane); mask bit i is 1 for an X/Z value bit.
+fn and_p(av: u32, ax: u32, bv: u32, bx: u32) -> vec2<u32> {
+    let any = ax | bx;
+    return vec2<u32>(av & bv & ~any, any & ~((~av & ~ax) | (~bv & ~bx)));
+}
+fn or_p(av: u32, ax: u32, bv: u32, bx: u32) -> vec2<u32> {
+    let known1 = (av & ~ax) | (bv & ~bx);
+    return vec2<u32>(known1, (ax | bx) & ~known1);
+}
+fn xor_p(av: u32, ax: u32, bv: u32, bx: u32) -> vec2<u32> {
+    let rx = ax | bx;
+    return vec2<u32>((av ^ bv) & ~rx, rx);
+}
+fn eq_p(av: u32, ax: u32, bv: u32, bx: u32) -> vec2<u32> {
+    if ((ax | bx) == 0u) {
+        return vec2<u32>(select(0u, 1u, av == bv), 0u);
+    }
+    if (((av ^ bv) & ~ax & ~bx) != 0u) {
+        return vec2<u32>(0u, 0u);
+    }
+    return vec2<u32>(0u, 1u);
+}
+fn ne_p(av: u32, ax: u32, bv: u32, bx: u32) -> vec2<u32> {
+    let q = eq_p(av, ax, bv, bx);
+    if (q.y != 0u) {
+        return vec2<u32>(0u, 1u);
+    }
+    return vec2<u32>(q.x ^ 1u, 0u);
+}
+fn merge_p(av: u32, ax: u32, bv: u32, bx: u32, mask: u32) -> vec2<u32> {
+    let agree = ~ax & ~bx & ~(av ^ bv);
+    return vec2<u32>(av & agree, ~agree & mask);
+}
+// Resolved condition: 1 known true, 0 known false, 2 unknown.
+fn t3(c: u32, x: u32) -> u32 {
+    if ((c & ~x) != 0u) { return 1u; }
+    if (x != 0u) { return 2u; }
+    return 0u;
+}
+fn poison_binary(d: u32, a: u32, b: u32, mask: u32) {
+    if (four() == 0u) { return; }
+    if ((rxget(a) | rxget(b)) != 0u) {
+        R[d] = 0u;
+        rxset(d, mask);
+    } else {
+        rxset(d, 0u);
+    }
+}
+
+fn apply_pokes(global_cycle: u32) {
+    for (var i: u32 = 0u; i < P.n_commands; i = i + 1u) {
+        let base = i * 6u;
+        if (commands[base] == CMD_POKE && commands[base + 1u] == global_cycle) {
+            let signal = commands[base + 2u];
+            let word = commands[base + 3u];
+            let value = commands[base + 4u];
+            let mask = commands[base + 5u];
+            let idx = sig_off(signal) + word;
+            S[idx] = (S[idx] & ~mask) | (value & mask);
+            sxset(idx, sxget(idx) & ~mask);
+        }
+    }
+}
+
+fn apply_checks(global_cycle: u32) {
+    for (var i: u32 = 0u; i < P.n_commands; i = i + 1u) {
+        let base = i * 6u;
+        if (commands[base] == CMD_CHECK && commands[base + 1u] == global_cycle) {
+            let signal = commands[base + 2u];
+            let word = commands[base + 3u];
+            let expected = commands[base + 4u] & commands[base + 5u];
+            let actual = S[sig_off(signal) + word] & commands[base + 5u];
+            if (actual != expected) {
+                let rec = lane * failure_stride() + 1u + fail_n * 6u;
+                failures[rec] = global_cycle;
+                failures[rec + 1u] = signal;
+                failures[rec + 2u] = word;
+                failures[rec + 3u] = expected;
+                failures[rec + 4u] = actual;
+                failures[rec + 5u] = commands[base + 5u];
+                fail_n = fail_n + 1u;
+            }
+        }
+    }
+}
+
+// Blocking write: participates in the settle loop's change detection.
+fn store_sig(sig: u32, val: u32, mask: u32) {
+    let idx = sig_off(sig);
+    let nv = val & mask;
+    if (S[idx] != nv) {
+        S[idx] = nv;
+        changed = 1u;
+    }
+}
+
+fn store_sig_xz(sig: u32, xval: u32, mask: u32) {
+    let idx = sig_off(sig);
+    let live = sxget(idx);
+    let nv = (live & ~mask) | (xval & mask);
+    if (nv != live) {
+        sxset(idx, nv);
+        changed = 1u;
+    }
+}
+
+// Resolve an element descriptor to its signal id; 0xFFFFFFFF means out of range.
+fn elem_eid(off: u32, idx: u32) -> u32 {
+    let first = elem_pool[off];
+    let lo = elem_pool[off + 1u];
+    let hi = elem_pool[off + 2u];
+    if (idx < lo || idx > hi) {
+        return 0xFFFFFFFFu;
+    }
+    return first + (idx - lo);
+}
+
+fn elem_mask(off: u32) -> u32 {
+    return elem_pool[off + 3u];
+}
+
+fn find_nba(sig: u32) -> u32 {
+    let ew = entry_words();
+    for (var i: u32 = 0u; i < nba_len; i = i + 1u) {
+        if (NBA[i * ew] == sig) {
+            return i;
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+
+fn push_nba(sig: u32, val: u32, mask: u32) {
+    if (nba_len >= P.nba_cap) {
+        overflow = 1u;
+        return;
+    }
+    let ew = entry_words();
+    let base = nba_len * ew;
+    NBA[base] = sig;
+    NBA[base + 1u] = val;
+    NBA[nba_mask_base(base)] = mask;
+    nba_len = nba_len + 1u;
+}
+
+// Queue the narrow unknown-mask twin of a value NBA entry. The entry layout
+// matches the value entry (signal, mask-plane word, store-enable mask); the
+// store-enable mask is a separate concept from the unknown-mask bits it
+// accompanies and must not be conflated with them.
+fn push_nba_xz_narrow(sig: u32, xval: u32, mask: u32) {
+    if (four() == 0u || overflow != 0u) {
+        return;
+    }
+    // Called after the value twin has been queued: mirror that same entry.
+    let ew = entry_words();
+    let base = (nba_len - 1u) * ew;
+    nxset(base, sig);
+    nxset(base + 1u, xval);
+    nxset(nba_mask_base(base), mask);
+}
+
+fn push_nba_xz_wide_reg(base: u32, dst: u32, src: u32, live: u32) {
+    nxset(base, dst);
+    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        let xv = select(0u, wxget(src, word), word < live);
+        nxset(base + 1u + word, xv);
+        nxset(nba_mask_base(base) + word, select(0u, 0xFFFFFFFFu, word < live));
+    }
+}
+
+fn push_nba_xz_wide_sig(base: u32, dst: u32, src: u32, live: u32) {
+    nxset(base, dst);
+    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        let xv = select(0u, sxget(sig_off(src) + word), word < live);
+        nxset(base + 1u + word, xv);
+        nxset(nba_mask_base(base) + word, select(0u, 0xFFFFFFFFu, word < live));
+    }
+}
+
+fn push_nba_wide_poison(dst: u32, two_state: u32) {
+    if (nba_len >= P.nba_cap) {
+        overflow = 1u;
+        return;
+    }
+    let ew = entry_words();
+    let base = nba_len * ew;
+    let sw = sig_w(dst);
+    let poison_x = select(0u, 0xFFFFFFFFu, two_state == 0u);
+    NBA[base] = dst;
+    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        let mask = select(0u, 0xFFFFFFFFu, word < sw);
+        NBA[base + 1u + word] = 0u;
+        NBA[nba_mask_base(base) + word] = mask;
+    }
+    if (four() != 0u) {
+        nxset(base, dst);
+        for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+            let mask = select(0u, 0xFFFFFFFFu, word < sw);
+            nxset(base + 1u + word, poison_x & mask);
+            nxset(nba_mask_base(base) + word, mask);
+        }
+    }
+    nba_len = nba_len + 1u;
+}
+
+fn push_nba_wide(sig: u32, src: u32) {
+    if (nba_len >= P.nba_cap) {
+        overflow = 1u;
+        return;
+    }
+    let ew = entry_words();
+    let base = nba_len * ew;
+    let sw = sig_w(sig);
+    NBA[base] = sig;
+    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        NBA[base + 1u + word] = W[w_off(src) + word];
+        NBA[nba_mask_base(base) + word] = select(0u, 0xFFFFFFFFu, word < sw);
+    }
+    if (four() != 0u) {
+        push_nba_xz_wide_reg(base, sig, src, sw);
+    }
+    nba_len = nba_len + 1u;
+}
+
+fn push_nba_wide_sig(dst: u32, src: u32) {
+    if (nba_len >= P.nba_cap) {
+        overflow = 1u;
+        return;
+    }
+    let ew = entry_words();
+    let base = nba_len * ew;
+    let sw = sig_w(src);
+    NBA[base] = dst;
+    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        NBA[base + 1u + word] = select(0u, S[sig_off(src) + word], word < sw);
+        NBA[nba_mask_base(base) + word] = select(0u, 0xFFFFFFFFu, word < sw);
+    }
+    if (four() != 0u) {
+        push_nba_xz_wide_sig(base, dst, src, sw);
+    }
+    nba_len = nba_len + 1u;
+}
+
+// Queue a snapshot of the current signal words (used by NBA wide range store).
+// The mask starts empty; `nba_entry_put` records only the bits this NBA event
+// assigns.
+fn push_nba_sig(sig: u32) {
+    if (nba_len >= P.nba_cap) {
+        overflow = 1u;
+        return;
+    }
+    let ew = entry_words();
+    let base = nba_len * ew;
+    let off = sig_off(sig);
+    let sw = sig_w(sig);
+    NBA[base] = sig;
+    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        let v = select(0u, S[off + word], word < sw);
+        NBA[base + 1u + word] = v;
+        NBA[nba_mask_base(base) + word] = 0u;
+    }
+    if (four() != 0u) {
+        nxset(base, sig);
+        for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+            let xv = select(0u, sxget(off + word), word < sw);
+            nxset(base + 1u + word, xv);
+            nxset(nba_mask_base(base) + word, 0u);
+        }
+    }
+    nba_len = nba_len + 1u;
+}
+
+fn commit_nba() {
+    let ew = entry_words();
+    for (var i: u32 = 0u; i < nba_len; i = i + 1u) {
+        let base = i * ew;
+        let sig = NBA[base];
+        let off = sig_off(sig);
+        if (P.reg_words > 0u) {
+            let sw = sig_w(sig);
+            for (var word: u32 = 0u; word < sw; word = word + 1u) {
+                let live = S[off + word];
+                let pending = NBA[base + 1u + word];
+                let mask = NBA[nba_mask_base(base) + word];
+                S[off + word] = (live & ~mask) | (pending & mask);
+            }
+        } else {
+            let live = S[off];
+            let pending = NBA[base + 1u];
+            let mask = NBA[nba_mask_base(base)];
+            S[off] = (live & ~mask) | (pending & mask);
+        }
+    }
+    if (four() != 0u) {
+        for (var i: u32 = 0u; i < nba_len; i = i + 1u) {
+            let base = i * ew;
+            let sig = nxget(base);
+            let off = sig_off(sig);
+            if (P.reg_words > 0u) {
+                let sw = sig_w(sig);
+                for (var word: u32 = 0u; word < sw; word = word + 1u) {
+                    let live = sxget(off + word);
+                    let pending = nxget(base + 1u + word);
+                    let mask = nxget(nba_mask_base(base) + word);
+                    sxset(off + word, (live & ~mask) | (pending & mask));
+                }
+            } else {
+                let live = sxget(off);
+                let pending = nxget(base + 1u);
+                let mask = nxget(nba_mask_base(base));
+                sxset(off, (live & ~mask) | (pending & mask));
+            }
+        }
+    }
+    nba_len = 0u;
+}
+
+fn mask_of(w: u32) -> u32 {
+    if (w >= 32u) {
+        return 0xFFFFFFFFu;
+    }
+    return (1u << w) - 1u;
+}
+
+fn top_mask(w: u32, word: u32) -> u32 {
+    let words = (max(w, 1u) + 31u) / 32u;
+    if (word + 1u < words) {
+        return 0xFFFFFFFFu;
+    }
+    let live = w - (words - 1u) * 32u;
+    if (live >= 32u) {
+        return 0xFFFFFFFFu;
+    }
+    return (1u << live) - 1u;
+}
+
+fn wmask_top(r: u32, w: u32) {
+    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        let live = top_mask(w, word);
+        W[w_off(r) + word] = W[w_off(r) + word] & live;
+        wxset(r, word, wxget(r, word) & live);
+    }
+}
+
+fn w64_unknown(a: u32, b: u32) -> u32 {
+    return wxget(a, 0u) | wxget(a, 1u) | wxget(b, 0u) | wxget(b, 1u);
+}
+
+fn w64_poison(dst: u32, unknown: u32, w: u32) {
+    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        var x = 0u;
+        if (unknown != 0u) {
+            x = 0xFFFFFFFFu;
+        }
+        wxset(dst, word, x);
+    }
+    wmask_top(dst, w);
+}
+
+fn wadd64(dst: u32, a: u32, b: u32, w: u32) {
+    let a0 = wget(a, 0u);
+    let a1 = wget(a, 1u);
+    let b0 = wget(b, 0u);
+    let b1 = wget(b, 1u);
+    let lo = a0 + b0;
+    let carry = lo < a0;
+    let hi = a1 + b1 + u32(carry);
+    wset(dst, 0u, lo);
+    wset(dst, 1u, hi);
+    w64_poison(dst, w64_unknown(a, b), w);
+}
+
+fn wsub64(dst: u32, a: u32, b: u32, w: u32) {
+    let a0 = wget(a, 0u);
+    let a1 = wget(a, 1u);
+    let b0 = wget(b, 0u);
+    let b1 = wget(b, 1u);
+    let lo = a0 - b0;
+    let borrow = a0 < b0;
+    let hi = a1 - b1 - u32(borrow);
+    wset(dst, 0u, lo);
+    wset(dst, 1u, hi);
+    w64_poison(dst, w64_unknown(a, b), w);
+}
+
+fn wneg64(dst: u32, a: u32, w: u32) {
+    let a0 = wget(a, 0u);
+    let a1 = wget(a, 1u);
+    let lo = 0u - a0;
+    let borrow = a0 != 0u;
+    let hi = 0u - a1 - u32(borrow);
+    wset(dst, 0u, lo);
+    wset(dst, 1u, hi);
+    w64_poison(dst, wxget(a, 0u) | wxget(a, 1u), w);
+}
+
+fn w64_signed_high(hi: u32, shift: u32) -> u32 {
+    if (shift == 0u) {
+        return hi;
+    }
+    let valid = (1u << (32u - shift)) - 1u;
+    let sign_bit = 1u << (31u - shift);
+    if ((hi & sign_bit) != 0u) {
+        return hi | ~valid;
+    }
+    return hi & valid;
+}
+
+fn wcmp64_result(a: u32, b: u32, kind: u32, flags: u32) -> u32 {
+    let a0 = wget(a, 0u);
+    let a1 = wget(a, 1u);
+    let b0 = wget(b, 0u);
+    let b1 = wget(b, 1u);
+    var ah = a1;
+    var bh = b1;
+    if (flags != 0xFFFFFFFFu) {
+        let sa = flags & 0xFFu;
+        let sb = (flags >> 8u) & 0xFFu;
+        ah = w64_signed_high(a1, sa);
+        bh = w64_signed_high(b1, sb);
+    }
+    let signed = flags != 0xFFFFFFFFu;
+    let eq = ah == bh && a0 == b0;
+    var lt = false;
+    if (ah == bh) {
+        lt = a0 < b0;
+    } else if (signed) {
+        lt = i32(ah) < i32(bh);
+    } else {
+        lt = ah < bh;
+    }
+    var result = false;
+    switch (kind) {
+        case 0u: { result = eq; }
+        case 1u: { result = !eq; }
+        case 2u: { result = lt; }
+        case 3u: { result = lt || eq; }
+        case 4u: { result = !lt && !eq; }
+        default: { result = !lt; }
+    }
+    return u32(result);
+}
+
+fn wcopy(dst: u32, src: u32) {
+    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        W[w_off(dst) + word] = W[w_off(src) + word];
+        wxset(dst, word, wxget(src, word));
+    }
+}
+
+fn wget_w(r: u32, bit: u32) -> u32 {
+    let wi = bit / 32u;
+    let bi = bit % 32u;
+    let lo = W[w_off(r) + wi] >> bi;
+    var hi: u32 = 0u;
+    if (bi > 0u && wi + 1u < P.reg_words) {
+        hi = W[w_off(r) + wi + 1u] << (32u - bi);
+    }
+    return lo | hi;
+}
+
+fn wget_w_x(r: u32, bit: u32) -> u32 {
+    if (four() == 0u) { return 0u; }
+    let wi = bit / 32u;
+    let bi = bit % 32u;
+    let lo = wxget(r, wi) >> bi;
+    var hi: u32 = 0u;
+    if (bi > 0u && wi + 1u < P.reg_words) {
+        hi = wxget(r, wi + 1u) << (32u - bi);
+    }
+    return lo | hi;
+}
+
+fn wget_s(sig: u32, bit: u32) -> u32 {
+    let off = sig_off(sig);
+    let wi = bit / 32u;
+    let bi = bit % 32u;
+    let lo = S[off + wi] >> bi;
+    var hi: u32 = 0u;
+    if (bi > 0u && wi + 1u < sig_w(sig)) {
+        hi = S[off + wi + 1u] << (32u - bi);
+    }
+    return lo | hi;
+}
+
+fn wget_s_x(sig: u32, bit: u32) -> u32 {
+    let off = sig_off(sig);
+    let wi = bit / 32u;
+    let bi = bit % 32u;
+    let lo = sxget(off + wi) >> bi;
+    var hi: u32 = 0u;
+    if (bi > 0u && wi + 1u < sig_w(sig)) {
+        hi = sxget(off + wi + 1u) << (32u - bi);
+    }
+    return lo | hi;
+}
+
+fn wput_s(sig: u32, bit: u32, val: u32, live: u32) {
+    let off = sig_off(sig);
+    let wi = bit / 32u;
+    let bi = bit % 32u;
+    let vmask = mask_of(live);
+    let v = val & vmask;
+    if (bi == 0u) {
+        let old = S[off + wi];
+        let nv = (old & ~vmask) | v;
+        S[off + wi] = nv;
+        if (nv != old) { changed = 1u; }
+    } else {
+        let rem = 32u - bi;
+        let old0 = S[off + wi];
+        let nv0 = (old0 & ~(vmask << bi)) | (v << bi);
+        S[off + wi] = nv0;
+        if (nv0 != old0) { changed = 1u; }
+        if (wi + 1u < sig_w(sig)) {
+            let old1 = S[off + wi + 1u];
+            let nv1 = (old1 & ~(vmask >> rem)) | (v >> rem);
+            S[off + wi + 1u] = nv1;
+            if (nv1 != old1) { changed = 1u; }
+        }
+    }
+}
+
+fn wput_s_x(sig: u32, bit: u32, val: u32, live: u32) {
+    let off = sig_off(sig);
+    let wi = bit / 32u;
+    let bi = bit % 32u;
+    let vmask = mask_of(live);
+    let v = val & vmask;
+    if (bi == 0u) {
+        let old = sxget(off + wi);
+        let nv = (old & ~vmask) | v;
+        sxset(off + wi, nv);
+        if (nv != old) { changed = 1u; }
+    } else {
+        let rem = 32u - bi;
+        let old0 = sxget(off + wi);
+        let nv0 = (old0 & ~(vmask << bi)) | (v << bi);
+        sxset(off + wi, nv0);
+        if (nv0 != old0) { changed = 1u; }
+        if (wi + 1u < sig_w(sig)) {
+            let old1 = sxget(off + wi + 1u);
+            let nv1 = (old1 & ~(vmask >> rem)) | (v >> rem);
+            sxset(off + wi + 1u, nv1);
+            if (nv1 != old1) { changed = 1u; }
+        }
+    }
+}
+
+fn wput_w(r: u32, bit: u32, val: u32, live: u32) {
+    let wi = bit / 32u;
+    if (wi >= P.reg_words) { return; }
+    let bi = bit % 32u;
+    let vmask = mask_of(live);
+    let v = val & vmask;
+    if (bi == 0u) {
+        W[w_off(r) + wi] = (W[w_off(r) + wi] & ~vmask) | v;
+    } else {
+        let rem = 32u - bi;
+        W[w_off(r) + wi] = (W[w_off(r) + wi] & ~(vmask << bi)) | (v << bi);
+        if (wi + 1u < P.reg_words) {
+            W[w_off(r) + wi + 1u] = (W[w_off(r) + wi + 1u] & ~(vmask >> rem)) | (v >> rem);
+        }
+    }
+}
+
+fn wput_w_x(r: u32, bit: u32, val: u32, live: u32) {
+    if (four() == 0u) { return; }
+    let wi = bit / 32u;
+    if (wi >= P.reg_words) { return; }
+    let bi = bit % 32u;
+    let vmask = mask_of(live);
+    let v = val & vmask;
+    if (bi == 0u) {
+        wxset(r, wi, (wxget(r, wi) & ~vmask) | v);
+    } else {
+        let rem = 32u - bi;
+        wxset(r, wi, (wxget(r, wi) & ~(vmask << bi)) | (v << bi));
+        if (wi + 1u < P.reg_words) {
+            wxset(r, wi + 1u, (wxget(r, wi + 1u) & ~(vmask >> rem)) | (v >> rem));
+        }
+    }
+}
+
+fn wshl_wide(r: u32, bits: u32) {
+    if (bits == 0u) {
+        return;
+    }
+    let wi = bits / 32u;
+    let bi = bits % 32u;
+    var old: array<u32, MAX_WREG_WORDS>;
+    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        old[word] = W[w_off(r) + word];
+    }
+    for (var i: u32 = 0u; i < P.reg_words; i = i + 1u) {
+        var v: u32 = 0u;
+        if (i >= wi) {
+            let src = old[i - wi];
+            if (bi == 0u) {
+                v = src;
+            } else {
+                v = src << bi;
+                if (i > wi) {
+                    v = v | (old[i - wi - 1u] >> (32u - bi));
+                }
+            }
+        }
+        W[w_off(r) + i] = v;
+    }
+}
+
+fn wshr_wide(r: u32, bits: u32) {
+    if (bits == 0u) {
+        return;
+    }
+    let wi = bits / 32u;
+    let bi = bits % 32u;
+    var old: array<u32, MAX_WREG_WORDS>;
+    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        old[word] = W[w_off(r) + word];
+    }
+    for (var i: u32 = 0u; i < P.reg_words; i = i + 1u) {
+        let src = i + wi;
+        var v: u32 = 0u;
+        if (src < P.reg_words) {
+            v = old[src] >> bi;
+            if (bi > 0u && src + 1u < P.reg_words) {
+                v = v | (old[src + 1u] << (32u - bi));
+            }
+        }
+        W[w_off(r) + i] = v;
+    }
+}
+
+fn wshl_wide_x(r: u32, bits: u32) {
+    if (bits == 0u || four() == 0u) {
+        return;
+    }
+    let wi = bits / 32u;
+    let bi = bits % 32u;
+    var oldx: array<u32, MAX_WREG_WORDS>;
+    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        oldx[word] = wxget(r, word);
+    }
+    for (var i: u32 = 0u; i < P.reg_words; i = i + 1u) {
+        var v: u32 = 0u;
+        if (i >= wi) {
+            let src = oldx[i - wi];
+            if (bi == 0u) {
+                v = src;
+            } else {
+                v = src << bi;
+                if (i > wi) {
+                    v = v | (oldx[i - wi - 1u] >> (32u - bi));
+                }
+            }
+        }
+        wxset(r, i, v);
+    }
+}
+
+fn wshr_wide_x(r: u32, bits: u32) {
+    if (bits == 0u || four() == 0u) {
+        return;
+    }
+    let wi = bits / 32u;
+    let bi = bits % 32u;
+    var oldx: array<u32, MAX_WREG_WORDS>;
+    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        oldx[word] = wxget(r, word);
+    }
+    for (var i: u32 = 0u; i < P.reg_words; i = i + 1u) {
+        let src = i + wi;
+        var v: u32 = 0u;
+        if (src < P.reg_words) {
+            v = oldx[src] >> bi;
+            if (bi > 0u && src + 1u < P.reg_words) {
+                v = v | (oldx[src + 1u] << (32u - bi));
+            }
+        }
+        wxset(r, i, v);
+    }
+}
+
+// `a << b` where `b >= w` is zero: the operand's width, not the register
+// width, bounds the shift (SV 11.4.10).
+fn shl_masked(a: u32, b: u32, w: u32, mask: u32) -> u32 {
+    if (b >= w) {
+        return 0u;
+    }
+    return (a << b) & mask;
+}
+
+fn shr_masked(a: u32, b: u32, w: u32) -> u32 {
+    if (b >= w) {
+        return 0u;
+    }
+    return a >> b;
+}
+
+// SV `>>>` on a signed operand of width `w`: fill with the operand's own sign
+// bit, not bit 31, and saturate to the operand mask.
+fn ashr(a: u32, b: u32, w: u32) -> u32 {
+    let m = mask_of(w);
+    var sign = 0u;
+    if (w > 0u && ((a >> (w - 1u)) & 1u) != 0u) {
+        sign = 1u;
+    }
+    if (b >= w) {
+        if (sign != 0u) {
+            return m;
+        }
+        return 0u;
+    }
+    let shifted = a >> b;
+    if (sign == 0u) {
+        return shifted & m;
+    }
+    let vac = w - b;
+    return (shifted | ((mask_of(b)) << vac)) & m;
+}
+
+fn cmp_signed_x(a: u32, sa: u32) -> i32 {
+    return bitcast<i32>(a << sa) >> sa;
+}
+
+fn cmp_signed_y(b: u32, sb: u32) -> i32 {
+    return bitcast<i32>(b << sb) >> sb;
+}
+
+fn sext(a: u32, sc: u32) -> i32 {
+    return bitcast<i32>(a << sc) >> sc;
+}
+
+fn parity(v: u32, mask: u32) -> u32 {
+    var x = v & mask;
+    x = x ^ (x >> 16u);
+    x = x ^ (x >> 8u);
+    x = x ^ (x >> 4u);
+    x = x ^ (x >> 2u);
+    x = x ^ (x >> 1u);
+    return x & 1u;
+}
+
+// Runs one block for this lane. Returns ST_OK, or a fault status.
+fn run_block(bi: u32) -> u32 {
+    let base = bi * 6u;
+    let start = blocks[base];
+    let len = blocks[base + 1u];
+    var p: u32 = 0u;
+    var guard: u32 = 0u;
+    loop {
+        if (p >= len) {
+            break;
+        }
+        guard = guard + 1u;
+        if (guard > 1048576u) {
+            fault_pc = p;
+            return ST_DIVERGED;
+        }
+        let ip = (start + p) * 6u;
+        let op = insns[ip];
+        let f0 = insns[ip + 1u];
+        let f1 = insns[ip + 2u];
+        let f2 = insns[ip + 3u];
+        let f3 = insns[ip + 4u];
+        let f4 = insns[ip + 5u];
+        var np = p + 1u;
+        switch op {
+            case OP_HALT: {
+                return ST_OK;
+            }
+            case OP_CONST: {
+                R[f0] = f1;
+                rxset(f0, 0u);
+            }
+            case OP_LOADSIG: {
+                R[f0] = S[sig_off(f1)];
+                rxset(f0, sxget(sig_off(f1)));
+            }
+            case OP_SIGBIT: {
+                let base = sig_off(f1);
+                R[f0] = (S[base] >> f2) & 1u;
+                rxset(f0, (sxget(base) >> f2) & 1u);
+            }
+            case OP_SIGRANGE: {
+                let base = sig_off(f1);
+                R[f0] = (S[base] >> f2) & f3;
+                rxset(f0, (sxget(base) >> f2) & f3);
+            }
+            case OP_SIGBITWIDE: {
+                R[f0] = wget_s(f1, f2) & 1u;
+                rxset(f0, wget_s_x(f1, f2) & 1u);
+            }
+            case OP_SIGRANGEWIDE: {
+                R[f0] = wget_s(f1, f2) & f3;
+                rxset(f0, wget_s_x(f1, f2) & f3);
+            }
+            case OP_BIT: {
+                R[f0] = (R[f1] >> f2) & 1u;
+                rxset(f0, (rxget(f1) >> f2) & 1u);
+            }
+            case OP_RANGE: {
+                R[f0] = (R[f1] >> f2) & f3;
+                rxset(f0, (rxget(f1) >> f2) & f3);
+            }
+            case OP_XOR: {
+                let q = xor_p(R[f1], rxget(f1), R[f2], rxget(f2));
+                R[f0] = q.x;
+                rxset(f0, q.y);
+            }
+            case OP_AND: {
+                let q = and_p(R[f1], rxget(f1), R[f2], rxget(f2));
+                R[f0] = q.x;
+                rxset(f0, q.y);
+            }
+            case OP_OR: {
+                let q = or_p(R[f1], rxget(f1), R[f2], rxget(f2));
+                R[f0] = q.x;
+                rxset(f0, q.y);
+            }
+            case OP_NOT: {
+                R[f0] = (~R[f1]) & f2;
+                rxset(f0, rxget(f1) & f2);
+            }
+            case OP_XORC: {
+                R[f0] = R[f1] ^ f2;
+            }
+            case OP_EQC: {
+                if (R[f1] == f2) {
+                    R[f0] = 1u;
+                } else {
+                    R[f0] = 0u;
+                }
+            }
+            case OP_ADD: {
+                if ((rxget(f1) | rxget(f2)) != 0u) {
+                    R[f0] = 0u;
+                    rxset(f0, f3);
+                } else {
+                    R[f0] = (R[f1] + R[f2]) & f3;
+                    rxset(f0, 0u);
+                }
+            }
+            case OP_SUB: {
+                if ((rxget(f1) | rxget(f2)) != 0u) {
+                    R[f0] = 0u;
+                    rxset(f0, f3);
+                } else {
+                    R[f0] = (R[f1] - R[f2]) & f3;
+                    rxset(f0, 0u);
+                }
+            }
+            case OP_MUL: {
+                if ((rxget(f1) | rxget(f2)) != 0u) {
+                    R[f0] = 0u;
+                    rxset(f0, f3);
+                } else {
+                    R[f0] = (R[f1] * R[f2]) & f3;
+                    rxset(f0, 0u);
+                }
+            }
+            case OP_MOD: {
+                let b = R[f2];
+                if (b == 0u) {
+                    fault_pc = p;
+                    return ST_FAULT;
+                }
+                R[f0] = (R[f1] % b) & f3;
+            }
+            case OP_DIV: {
+                let b = R[f2];
+                if (b == 0u) {
+                    fault_pc = p;
+                    return ST_FAULT;
+                }
+                R[f0] = (R[f1] / b) & f3;
+            }
+            case OP_DIVS: {
+                let rem = f3 & 1u;
+                let sa = (f3 >> 1u) & 0x3fu;
+                let sb = (f3 >> 10u) & 0x3fu;
+                let xr = R[f1];
+                let yr = R[f2];
+                let x = sext(xr, sa);
+                let y = sext(yr, sb);
+                if (y == 0) {
+                    fault_pc = p;
+                    return ST_FAULT;
+                }
+                let sx = x < 0;
+                let sy = y < 0;
+                var ax = bitcast<u32>(x);
+                var ay = bitcast<u32>(y);
+                if (sx) { ax = 0u - ax; }
+                if (sy) { ay = 0u - ay; }
+                let uq = ax / ay;
+                let ur = ax % ay;
+                var z: u32;
+                if (rem != 0u) {
+                    z = ur;
+                    if (sx) { z = 0u - z; }
+                } else {
+                    z = uq;
+                    if (sx != sy) { z = 0u - z; }
+                }
+                R[f0] = z & f4;
+            }
+            case OP_NEGATE: {
+                R[f0] = (0u - R[f1]) & f2;
+            }
+            case OP_MASK: {
+                R[f0] = R[f0] & f1;
+            }
+            case OP_SHL: {
+                R[f0] = shl_masked(R[f1], R[f2], f3, f4);
+                poison_binary(f0, f1, f2, f4);
+            }
+            case OP_SHR: {
+                R[f0] = shr_masked(R[f1], R[f2], f3);
+                poison_binary(f0, f1, f2, f3);
+            }
+            case OP_ASHR: {
+                R[f0] = ashr(R[f1], R[f2], f3);
+                poison_binary(f0, f1, f2, mask_of(f3));
+            }
+            case OP_EQ: {
+                let q = eq_p(R[f1], rxget(f1), R[f2], rxget(f2));
+                R[f0] = q.x;
+                rxset(f0, q.y);
+            }
+            case OP_NEQ: {
+                let q = ne_p(R[f1], rxget(f1), R[f2], rxget(f2));
+                R[f0] = q.x;
+                rxset(f0, q.y);
+            }
+            case OP_LT: {
+                R[f0] = select(0u, 1u, R[f1] < R[f2]);
+                poison_binary(f0, f1, f2, 1u);
+            }
+            case OP_LEQ: {
+                R[f0] = select(0u, 1u, R[f1] <= R[f2]);
+                poison_binary(f0, f1, f2, 1u);
+            }
+            case OP_GT: {
+                R[f0] = select(0u, 1u, R[f1] > R[f2]);
+                poison_binary(f0, f1, f2, 1u);
+            }
+            case OP_GEQ: {
+                R[f0] = select(0u, 1u, R[f1] >= R[f2]);
+                poison_binary(f0, f1, f2, 1u);
+            }
+            case OP_CMPS: {
+                let sa = f4 & 0xFFu;
+                let sb = (f4 >> 8u) & 0xFFu;
+                let x = cmp_signed_x(R[f1], sa);
+                let y = cmp_signed_y(R[f2], sb);
+                var r = 0u;
+                if (f3 == 0u) {
+                    r = select(0u, 1u, x < y);
+                } else if (f3 == 1u) {
+                    r = select(0u, 1u, x <= y);
+                } else if (f3 == 2u) {
+                    r = select(0u, 1u, x > y);
+                } else {
+                    r = select(0u, 1u, x >= y);
+                }
+                R[f0] = r;
+                poison_binary(f0, f1, f2, 1u);
+            }
+            case OP_SEL: {
+                let cond = t3(R[f1], rxget(f1));
+                var v = R[f3];
+                var vx = rxget(f3);
+                if (cond == 1u) {
+                    v = R[f2];
+                    vx = rxget(f2);
+                } else if (cond == 2u) {
+                    let m = merge_p(R[f2], rxget(f2), R[f3], rxget(f3), f4);
+                    v = m.x;
+                    vx = m.y;
+                }
+                R[f0] = v & f4;
+                rxset(f0, vx);
+            }
+            case OP_LOGNOT: {
+                let sv = R[f1];
+                let sx = rxget(f1);
+                let known_true = (sv & ~sx) != 0u;
+                let known_false = sx == 0u && sv == 0u;
+                if (known_true) {
+                    R[f0] = 0u;
+                    rxset(f0, 0u);
+                } else if (known_false) {
+                    R[f0] = 1u;
+                    rxset(f0, 0u);
+                } else {
+                    R[f0] = 0u;
+                    rxset(f0, 1u);
+                }
+            }
+            case OP_LOGAND: {
+                let av = R[f1];
+                let ax = rxget(f1);
+                let bv = R[f2];
+                let bx = rxget(f2);
+                let a_true = (av & ~ax) != 0u;
+                let a_false = ax == 0u && av == 0u;
+                let b_true = (bv & ~bx) != 0u;
+                let b_false = bx == 0u && bv == 0u;
+                if ((!a_true && a_false) || (!b_true && b_false)) {
+                    R[f0] = 0u;
+                    rxset(f0, 0u);
+                } else if (a_true && b_true) {
+                    R[f0] = 1u;
+                    rxset(f0, 0u);
+                } else {
+                    R[f0] = 0u;
+                    rxset(f0, 1u);
+                }
+            }
+            case OP_LOGOR: {
+                let av = R[f1];
+                let ax = rxget(f1);
+                let bv = R[f2];
+                let bx = rxget(f2);
+                let a_true = (av & ~ax) != 0u;
+                let a_false = ax == 0u && av == 0u;
+                let b_true = (bv & ~bx) != 0u;
+                let b_false = bx == 0u && bv == 0u;
+                if (a_true || b_true) {
+                    R[f0] = 1u;
+                    rxset(f0, 0u);
+                } else if (a_false && b_false) {
+                    R[f0] = 0u;
+                    rxset(f0, 0u);
+                } else {
+                    R[f0] = 0u;
+                    rxset(f0, 1u);
+                }
+            }
+            case OP_REDOR: {
+                let sv = R[f1];
+                let sx = rxget(f1);
+                R[f0] = select(0u, 1u, sv != 0u);
+                if (four() != 0u) {
+                    if (sx == 0u) {
+                        rxset(f0, 0u);
+                    } else if ((sv & ~sx) != 0u) {
+                        R[f0] = 1u;
+                        rxset(f0, 0u);
+                    } else {
+                        R[f0] = 0u;
+                        rxset(f0, 1u);
+                    }
+                }
+            }
+            case OP_REDAND: {
+                let sv = R[f1];
+                let sx = rxget(f1);
+                R[f0] = select(0u, 1u, sv == f2);
+                if (four() != 0u) {
+                    if (((~sv) & (~sx) & f2) != 0u) {
+                        R[f0] = 0u;
+                        rxset(f0, 0u);
+                    } else if ((sx & f2) != 0u) {
+                        R[f0] = 0u;
+                        rxset(f0, 1u);
+                    } else {
+                        rxset(f0, 0u);
+                    }
+                }
+            }
+            case OP_REDXOR: {
+                let sv = R[f1];
+                let sx = rxget(f1);
+                R[f0] = parity(sv, 0xFFFFFFFFu);
+                if (four() != 0u) {
+                    if (sx != 0u) {
+                        R[f0] = 0u;
+                        rxset(f0, 1u);
+                    } else {
+                        rxset(f0, 0u);
+                    }
+                }
+            }
+            case OP_CONCAT2: {
+                let hi = R[f1] & mask_of(f2);
+                let lo = R[f3] & mask_of(f4);
+                R[f0] = (hi << f4) | lo;
+                if (four() != 0u) {
+                    let hx = rxget(f1) & mask_of(f2);
+                    let lx = rxget(f3) & mask_of(f4);
+                    let dx = ((hx << f4) | lx) & mask_of(f2 + f4);
+                    rxset(f0, dx);
+                }
+            }
+            case OP_STORE: {
+                let off = sig_off(f0);
+                let ax = rxget(f1);
+                store_sig(f0, R[f1], f2);
+                sxset(off, ax & f2);
+            }
+            case OP_STORENBA: {
+                let src = R[f1];
+                let ax = rxget(f1);
+                let mask = f3;
+                push_nba(f0, src & mask, mask);
+                push_nba_xz_narrow(f0, ax & mask, mask);
+            }
+            case OP_CONSTNBA: {
+                push_nba(f0, f1, mask_of(f2));
+            }
+            case OP_RANGESTORE: {
+                let cur = S[sig_off(f0)];
+                let w = f1 - f2 + 1u;
+                let wm = mask_of(w);
+                let field = (R[f3] & wm) << f2;
+                let lowmask = wm << f2;
+                store_sig(f0, (cur & ~lowmask) | field, 0xFFFFFFFFu);
+                if (four() != 0u) {
+                    let xcur = sxget(sig_off(f0));
+                    let xfield = (rxget(f3) & wm) << f2;
+                    store_sig_xz(f0, (xcur & ~lowmask) | xfield, 0xFFFFFFFFu);
+                }
+            }
+            case OP_RANGESTORENBA: {
+                let w = f1 - f2 + 1u;
+                let wm = mask_of(w);
+                let field = (R[f3] & wm) << f2;
+                let lowmask = wm << f2;
+                let ax = rxget(f3);
+                let slot = find_nba(f0);
+                var base = S[sig_off(f0)];
+                if (slot != 0xFFFFFFFFu) {
+                    let ew = entry_words();
+                    let sbase = slot * ew;
+                    base = NBA[sbase + 1u];
+                    NBA[sbase + 1u] = (base & ~lowmask) | field;
+                    NBA[nba_mask_base(sbase)] = NBA[nba_mask_base(sbase)] | lowmask;
+                    let xcur = nxget(sbase + 1u);
+                    let xfield = (ax & wm) << f2;
+                    nxset(sbase + 1u, (xcur & ~lowmask) | xfield);
+                    nxset(nba_mask_base(sbase), nxget(nba_mask_base(sbase)) | lowmask);
+                } else {
+                    push_nba(f0, (base & ~lowmask) | field, lowmask);
+                    let cur_xz = sxget(sig_off(f0));
+                    push_nba_xz_narrow(f0, (cur_xz & ~lowmask) | ((ax & wm) << f2), lowmask);
+                }
+            }
+            case OP_RANGEFILLW: {
+                wide_range_fill(f0, f2, f1, f3, 0u);
+            }
+            case OP_RANGEFILLNBAW: {
+                wide_range_fill(f0, f2, f1, f3, 1u);
+            }
+            case OP_RANGESTOREW: {
+                narrow_range_store_w(f0, f2, f1, f3, f4, 0u);
+            }
+            case OP_RANGESTORENBAW: {
+                narrow_range_store_w(f0, f2, f1, f3, f4, 1u);
+            }
+
+            // ---- wide bank -------------------------------------------------
+            case OP_WLOADSIG: {
+                let off = sig_off(f1);
+                let sw = sig_w(f1);
+                for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                    let v = select(0u, S[off + word], word < sw);
+                    wset(f0, word, v);
+                    let x = select(0u, sxget(off + word), word < sw);
+                    wxset(f0, word, x);
+                }
+            }
+            case OP_WCONST: {
+                for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                    let v = select(0u, const_pool[f1 + word], word < f2);
+                    wset(f0, word, v);
+                    wxset(f0, word, 0u);
+                }
+            }
+            case OP_WXOR: {
+                for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                    let q = xor_p(wget(f1, word), wxget(f1, word), wget(f2, word), wxget(f2, word));
+                    wset(f0, word, q.x);
+                    wxset(f0, word, q.y);
+                }
+            }
+            case OP_WAND: {
+                for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                    let q = and_p(wget(f1, word), wxget(f1, word), wget(f2, word), wxget(f2, word));
+                    wset(f0, word, q.x);
+                    wxset(f0, word, q.y);
+                }
+            }
+            case OP_WOR: {
+                for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                    let q = or_p(wget(f1, word), wxget(f1, word), wget(f2, word), wxget(f2, word));
+                    wset(f0, word, q.x);
+                    wxset(f0, word, q.y);
+                }
+            }
+            case OP_WADD64: {
+                wadd64(f0, f1, f2, f3);
+            }
+            case OP_WSUB64: {
+                wsub64(f0, f1, f2, f3);
+            }
+            case OP_WNEG64: {
+                wneg64(f0, f1, f2);
+            }
+            case OP_WCMP64: {
+                R[f0] = wcmp64_result(f1, f2, f3, f4);
+                rxset(f0, w64_unknown(f1, f2));
+            }
+            case OP_WNOT: {
+                for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                    wset(f0, word, ~wget(f1, word));
+                    wxset(f0, word, wxget(f1, word));
+                }
+                wmask_top(f0, f2);
+            }
+            case OP_WSEL: {
+                let cond = t3(R[f1], rxget(f1));
+                if (cond == 1u) {
+                    wcopy(f0, f2);
+                } else if (cond == 0u) {
+                    wcopy(f0, f3);
+                } else {
+                    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                        let av = wget(f2, word);
+                        let ax = wxget(f2, word);
+                        let bv = wget(f3, word);
+                        let bx = wxget(f3, word);
+                        let q = merge_p(av, ax, bv, bx, 0xFFFFFFFFu);
+                        wset(f0, word, q.x);
+                        wxset(f0, word, q.y);
+                    }
+                }
+            }
+            case OP_WCONCATPART: {
+                if (f4 == 1u) {
+                    if (f3 != 0u) {
+                        wcopy(f0, f1);
+                    } else {
+                        wset(f0, 0u, R[f1]);
+                        wxset(f0, 0u, rxget(f1));
+                        for (var word: u32 = 1u; word < P.reg_words; word = word + 1u) {
+                            wset(f0, word, 0u);
+                            wxset(f0, word, 0u);
+                        }
+                    }
+                } else {
+                    wshl_wide(f0, f2);
+                    wshl_wide_x(f0, f2);
+                    if (f3 != 0u) {
+                        for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                            wset(f0, word, wget(f0, word) | wget(f1, word));
+                            wxset(f0, word, wxget(f0, word) | wxget(f1, word));
+                        }
+                    } else {
+                        wset(f0, 0u, wget(f0, 0u) | R[f1]);
+                        wxset(f0, 0u, wxget(f0, 0u) | rxget(f1));
+                    }
+                }
+            }
+            case OP_WMASK: {
+                wmask_top(f0, f2);
+            }
+            case OP_WSIGRANGE: {
+                for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                    let live = f3 - word * 32u;
+                    var v = 0u;
+                    var x = 0u;
+                    if (live > 0u) {
+                        let chunk = wget_s(f1, f2 + word * 32u);
+                        v = chunk & mask_of(min(live, 32u));
+                        let xchunk = wget_s_x(f1, f2 + word * 32u);
+                        x = xchunk & mask_of(min(live, 32u));
+                    }
+                    wset(f0, word, v);
+                    wxset(f0, word, x);
+                }
+            }
+            case OP_WREPL: {
+                let part = R[f1] & mask_of(f2);
+                let part_x = rxget(f1) & mask_of(f2);
+                for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                    wset(f0, word, 0u);
+                    wxset(f0, word, 0u);
+                }
+                for (var copy: u32 = 0u; copy < f3; copy = copy + 1u) {
+                    wput_w(f0, copy * f2, part, f2);
+                    wput_w_x(f0, copy * f2, part_x, f2);
+                }
+            }
+            case OP_WSTORE: {
+                let off = sig_off(f0);
+                let sw = sig_w(f0);
+                for (var word: u32 = 0u; word < sw; word = word + 1u) {
+                    let idx = off + word;
+                    let v = wget(f1, word);
+                    if (S[idx] != v) {
+                        S[idx] = v;
+                        changed = 1u;
+                    }
+                    sxset(idx, wxget(f1, word));
+                }
+            }
+            case OP_WSTORENBA: {
+                push_nba_wide(f0, f1);
+            }
+            case OP_WRANGESTORE: {
+                wide_range_store(f0, f1, f2, f3, 0u);
+            }
+            case OP_WRANGESTORENBA: {
+                wide_range_store(f0, f1, f2, f3, 1u);
+            }
+            case OP_WREDOR: {
+                var any: u32 = 0u;
+                var unknown: u32 = 0u;
+                for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                    let v = wget(f1, word);
+                    let x = wxget(f1, word);
+                    if ((v & ~x) != 0u) {
+                        any = 1u;
+                    }
+                    if (x != 0u) {
+                        unknown = 1u;
+                    }
+                }
+                R[f0] = any;
+                if (four() != 0u) {
+                    if (any == 0u && unknown != 0u) {
+                        R[f0] = 0u;
+                        rxset(f0, 1u);
+                    } else {
+                        rxset(f0, 0u);
+                    }
+                }
+            }
+            case OP_WREDAND: {
+                var all: u32 = 1u;
+                var unknown: u32 = 0u;
+                var known_zero: u32 = 0u;
+                for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                    let expect = top_mask(f2, word);
+                    let v = wget(f1, word);
+                    let x = wxget(f1, word) & expect;
+                    if (v != expect) {
+                        all = 0u;
+                    }
+                    if (x != 0u) {
+                        unknown = 1u;
+                    }
+                    if (((~v) & ~x & expect) != 0u) {
+                        known_zero = 1u;
+                    }
+                }
+                R[f0] = all;
+                if (four() != 0u) {
+                    if (known_zero != 0u) {
+                        R[f0] = 0u;
+                        rxset(f0, 0u);
+                    } else if (unknown != 0u) {
+                        R[f0] = 0u;
+                        rxset(f0, 1u);
+                    } else {
+                        rxset(f0, 0u);
+                    }
+                }
+            }
+            case OP_WRANGEFROMW: {
+                R[f0] = wget_w(f1, f2) & f3;
+                rxset(f0, wget_w_x(f1, f2) & f3);
+            }
+            case OP_WBITFROMW: {
+                R[f0] = (wget(f1, f2 / 32u) >> (f2 % 32u)) & 1u;
+                rxset(f0, (wxget(f1, f2 / 32u) >> (f2 % 32u)) & 1u);
+            }
+            case OP_WRANGE: {
+                wcopy(f0, f1);
+                wshr_wide(f0, f2);
+                wshr_wide_x(f0, f2);
+                wmask_top(f0, f3);
+            }
+            case OP_WASHR: {
+                let w = f3;
+                let n = R[f2];
+                let sign = (wget_w(f1, w - 1u) & 1u) != 0u;
+                let amtx = four() != 0u && rxget(f2) != 0u;
+                let signx = four() != 0u && n > 0u && w > 0u
+                    && (wget_w_x(f1, w - 1u) & 1u) != 0u;
+                let poison = amtx || signx;
+                if (n >= w) {
+                    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                        wset(f0, word, select(0u, 0xFFFFFFFFu, sign));
+                    }
+                } else if (sign) {
+                    wcopy(f0, f1);
+                    wshr_wide(f0, n);
+                    wput_w(f0, w - n, 0xFFFFFFFFu, n);
+                } else {
+                    wcopy(f0, f1);
+                    wshr_wide(f0, n);
+                }
+                if (four() != 0u) {
+                    if (poison) {
+                        for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                            wset(f0, word, 0u);
+                            wxset(f0, word, top_mask(w, word));
+                        }
+                    } else if (n < w) {
+                        wshr_wide_x(f0, n);
+                        wmask_top(f0, w);
+                    } else {
+                        for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                            wxset(f0, word, 0u);
+                        }
+                    }
+                } else {
+                    wmask_top(f0, w);
+                }
+            }
+            case OP_WFROMN: {
+                let raw = R[f0];
+                let width = f1;
+                var lo = raw;
+                var hi = 0u;
+                if (width >= 1u && width <= 32u && (raw & (1u << (width - 1u))) != 0u) {
+                    var low_mask = (1u << width) - 1u;
+                    if (width == 32u) {
+                        low_mask = 0xFFFFFFFFu;
+                    }
+                    lo = raw | ~low_mask;
+                    hi = 0xFFFFFFFFu;
+                }
+                wset(f0, 0u, lo);
+                wxset(f0, 0u, rxget(f0));
+                for (var word: u32 = 1u; word < P.reg_words; word = word + 1u) {
+                    var out_word = 0u;
+                    if (word == 1u) {
+                        out_word = hi;
+                    }
+                    wset(f0, word, out_word);
+                    wxset(f0, word, 0u);
+                }
+            }
+            case OP_NFROMW: {
+                R[f0] = wget(f0, 0u) & f1;
+                rxset(f0, wxget(f0, 0u) & f1);
+            }
+            case OP_WCOPY: {
+                wcopy(f0, f1);
+            }
+
+            case OP_BRFALSE: {
+                if (R[f0] == 0u) {
+                    np = f1;
+                }
+            }
+            case OP_BRNZ: {
+                if (R[f0] != 0u) {
+                    np = f1;
+                }
+            }
+            case OP_BRSIGFALSE: {
+                let v = (S[sig_off(f0)] >> f1) & 1u;
+                if (v == 0u) {
+                    np = f2;
+                }
+            }
+            case OP_JMP: {
+                np = f0;
+            }
+            case OP_CASEJMP: {
+                let idx = R[f0];
+                var tgt = f3;
+                if (idx < f2) {
+                    tgt = jump_pool[f1 + idx];
+                }
+                np = tgt;
+            }
+            case OP_CASEMASKJMP: {
+                let v = R[f0] & f1;
+                let idx = (v >> f2) & f3;
+                np = jump_pool[f4 + idx];
+            }
+            case OP_BITDYN: {
+                if (four() != 0u && rxget(f2) != 0u) {
+                    R[f0] = 0u;
+                    rxset(f0, 1u);
+                } else {
+                    let idx = R[f2];
+                    if (idx >= f3) {
+                        fault_pc = p;
+                        return ST_FAULT;
+                    }
+                    R[f0] = (R[f1] >> idx) & 1u;
+                    rxset(f0, (rxget(f1) >> idx) & 1u);
+                }
+            }
+            case OP_RANGESELW: {
+                let m = mask_of(f3);
+                if (four() != 0u && rxget(f2) != 0u) {
+                    R[f0] = 0u;
+                    rxset(f0, m);
+                } else {
+                    var lo: i32;
+                    if (f4 != 0u) {
+                        lo = i32(R[f2]) - i32(f3) + 1i;
+                    } else {
+                        lo = i32(R[f2]);
+                    }
+                    if (lo < 0i) {
+                        lo = 0i;
+                    }
+                    if (lo < 32i) {
+                        R[f0] = (R[f1] >> u32(lo)) & m;
+                        rxset(f0, (rxget(f1) >> u32(lo)) & m);
+                    } else {
+                        R[f0] = 0u;
+                        rxset(f0, m);
+                    }
+                }
+            }
+            case OP_SIGRANGEDYN: {
+                let lo = R[f2];
+                let m = mask_of(f3);
+                if (four() != 0u && rxget(f2) != 0u) {
+                    R[f0] = 0u;
+                    rxset(f0, m);
+                } else {
+                    if (f3 > f4 || lo > f4 - f3) {
+                        fault_pc = p;
+                        return ST_FAULT;
+                    }
+                    R[f0] = wget_s(f1, lo) & m;
+                    rxset(f0, wget_s_x(f1, lo) & m);
+                }
+            }
+            case OP_BITSTOREDYN: {
+                let idx_x = rxget(f1);
+                if (!(four() != 0u && idx_x != 0u)) {
+                    let idx = R[f1];
+                    if (idx < f3) {
+                        let b = R[f2] & 1u;
+                        let bx = rxget(f2) & 1u;
+                        wput_s(f0, idx, b, 1u);
+                        wput_s_x(f0, idx, bx, 1u);
+                        changed = 1u;
+                    }
+                }
+            }
+            case OP_RANGESTOREDYN: {
+                let idx_x = rxget(f1);
+                if (!(four() != 0u && idx_x != 0u)) {
+                    let lo = R[f1];
+                    if (f3 > f4 || lo > f4 - f3) {
+                        fault_pc = p;
+                        return ST_FAULT;
+                    }
+                    let v = R[f2] & mask_of(f3);
+                    let x = rxget(f2) & mask_of(f3);
+                    wput_s(f0, lo, v, f3);
+                    wput_s_x(f0, lo, x, f3);
+                    changed = 1u;
+                }
+            }
+            case OP_RANGESTORENBADYN: {
+                let idx_x = rxget(f1);
+                if (!(four() != 0u && idx_x != 0u)) {
+                    let lo = R[f1];
+                    if (f3 > f4 || lo > f4 - f3) {
+                        fault_pc = p;
+                        return ST_FAULT;
+                    }
+                    let v = R[f2] & mask_of(f3);
+                    let x = rxget(f2) & mask_of(f3);
+                    dyn_range_store_nba(f0, lo, v, f3, x);
+                }
+            }
+            case OP_ELEMLOAD: {
+                let idx = R[f1];
+                let idx_x = rxget(f1);
+                if (four() != 0u && idx_x != 0u) {
+                    R[f2] = 0u;
+                    rxset(f2, elem_mask(f0));
+                } else {
+                    let eid = elem_eid(f0, idx);
+                    if (eid == 0xFFFFFFFFu) {
+                        fault_pc = p;
+                        return ST_FAULT;
+                    }
+                    R[f2] = S[sig_off(eid)];
+                    rxset(f2, sxget(sig_off(eid)));
+                }
+            }
+            case OP_ELEMSTORE: {
+                let idx_x = rxget(f1);
+                if (idx_x == 0u) {
+                    let eid = elem_eid(f0, R[f1]);
+                    if (eid != 0xFFFFFFFFu) {
+                        let mask = elem_mask(f0);
+                        store_sig(eid, R[f2], mask);
+                        store_sig_xz(eid, rxget(f2), mask);
+                    }
+                }
+            }
+            case OP_WELEMLOAD: {
+                let idx_x = rxget(f1);
+                if (four() != 0u && idx_x != 0u) {
+                    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                        wset(f2, word, 0u);
+                        wxset(f2, word, 0xFFFFFFFFu);
+                    }
+                } else {
+                    let eid = elem_eid(f0, R[f1]);
+                    if (eid == 0xFFFFFFFFu) {
+                        fault_pc = p;
+                        return ST_FAULT;
+                    }
+                    let off = sig_off(eid);
+                    let sw = sig_w(eid);
+                    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+                        let v = select(0u, S[off + word], word < sw);
+                        let x = select(0u, sxget(off + word), word < sw);
+                        wset(f2, word, v);
+                        wxset(f2, word, x);
+                    }
+                }
+            }
+            case OP_WELEMSTORE: {
+                let idx_x = rxget(f1);
+                if (idx_x == 0u) {
+                    let eid = elem_eid(f0, R[f1]);
+                    if (eid != 0xFFFFFFFFu) {
+                        let off = sig_off(eid);
+                        let sw = sig_w(eid);
+                        for (var word: u32 = 0u; word < sw; word = word + 1u) {
+                            let idx = off + word;
+                            let v = wget(f2, word);
+                            if (S[idx] != v) {
+                                S[idx] = v;
+                                changed = 1u;
+                            }
+                            sxset(idx, wxget(f2, word));
+                        }
+                    }
+                }
+            }
+            case OP_WELEMSTORENBA: {
+                let idx_x = rxget(f1);
+                if (idx_x == 0u) {
+                    let eid = elem_eid(f0, R[f1]);
+                    if (eid != 0xFFFFFFFFu) {
+                        push_nba_wide(eid, f2);
+                    }
+                }
+            }
+            case OP_WNBAFROMELEM: {
+                let idx = S[sig_off(f2)];
+                let idx_x = sxget(sig_off(f2));
+                if (idx_x != 0u) {
+                    push_nba_wide_poison(f1, f4);
+                } else {
+                    let eid = elem_eid(f0, idx);
+                    if (eid == 0xFFFFFFFFu) {
+                        fault_pc = p;
+                        return ST_FAULT;
+                    }
+                    push_nba_wide_sig(f1, eid);
+                }
+            }
+            case OP_ELEMSTORENBA: {
+                let idx_x = rxget(f1);
+                if (idx_x == 0u) {
+                    let eid = elem_eid(f0, R[f1]);
+                    if (eid != 0xFFFFFFFFu) {
+                        let mask = elem_mask(f0);
+                        let x = rxget(f2) & mask;
+                        push_nba(eid, R[f2] & mask, mask);
+                        push_nba_xz_narrow(eid, x, mask);
+                    }
+                }
+            }
+            case OP_ELEMSTORENBAFROMSIG: {
+                let idx_x = rxget(f1);
+                let v = S[sig_off(f2)];
+                let xv = sxget(sig_off(f2));
+                R[f3] = v;
+                rxset(f3, xv);
+                if (idx_x == 0u) {
+                    let eid = elem_eid(f0, R[f1]);
+                    if (eid != 0xFFFFFFFFu) {
+                        let mask = elem_mask(f0);
+                        push_nba(eid, v & mask, mask);
+                        push_nba_xz_narrow(eid, xv & mask, mask);
+                    }
+                }
+            }
+            case OP_NBAFROMELEM: {
+                let idx = S[sig_off(f2)];
+                let idx_x = sxget(sig_off(f2));
+                let mask = mask_of(f3);
+                if (idx_x != 0u) {
+                    let poison_x = select(0u, mask, f4 == 0u);
+                    push_nba(f1, 0u, mask);
+                    push_nba_xz_narrow(f1, poison_x, mask);
+                } else {
+                    let eid = elem_eid(f0, idx);
+                    if (eid == 0xFFFFFFFFu) {
+                        fault_pc = p;
+                        return ST_FAULT;
+                    }
+                    let ev = S[sig_off(eid)];
+                    let ex = sxget(sig_off(eid));
+                    push_nba(f1, ev & mask, mask);
+                    push_nba_xz_narrow(f1, ex & mask, mask);
+                }
+            }
+            case OP_NOP: {
+            }
+            default: {
+                fault_pc = p;
+                return ST_FAULT;
+            }
+        }
+        if (overflow != 0u) {
+            fault_pc = p;
+            return ST_NBA_OVERFLOW;
+        }
+        p = np;
+    }
+    return ST_OK;
+}
+
+fn wide_range_store(sig: u32, lo: u32, src: u32, w: u32, nba: u32) {
+    let chunks = (max(w, 1u) + 31u) / 32u;
+    if (nba != 0u) {
+        let slot = find_nba(sig);
+        if (slot != 0xFFFFFFFFu) {
+            let ew = entry_words();
+            let base = slot * ew;
+            for (var i: u32 = 0u; i < chunks; i = i + 1u) {
+                let live = min(w - i * 32u, 32u);
+                let bitpos = lo + i * 32u;
+                nba_entry_put(base, bitpos, wget_w(src, i * 32u), live);
+                if (four() != 0u) {
+                    nba_entry_put_xz(base, bitpos, wget_w_x(src, i * 32u), live);
+                }
+            }
+        } else {
+            push_nba_sig(sig);
+            if (overflow == 0u) {
+                let ew = entry_words();
+                let base = (nba_len - 1u) * ew;
+                for (var i: u32 = 0u; i < chunks; i = i + 1u) {
+                    let live = min(w - i * 32u, 32u);
+                    let bitpos = lo + i * 32u;
+                    nba_entry_put(base, bitpos, wget_w(src, i * 32u), live);
+                    if (four() != 0u) {
+                        nba_entry_put_xz(base, bitpos, wget_w_x(src, i * 32u), live);
+                    }
+                }
+            }
+        }
+    } else {
+        for (var i: u32 = 0u; i < chunks; i = i + 1u) {
+            let live = min(w - i * 32u, 32u);
+            wput_s(sig, lo + i * 32u, wget_w(src, i * 32u), live);
+            wput_s_x(sig, lo + i * 32u, wget_w_x(src, i * 32u), live);
+        }
+    }
+}
+
+fn narrow_range_store_w(sig: u32, lo: u32, hi: u32, src: u32, mask: u32, nba: u32) {
+    let w = hi - lo + 1u;
+    let live = min(w, 32u);
+    let val = R[src] & mask;
+    let xval = rxget(src) & mask;
+    if (nba != 0u) {
+        let slot = find_nba(sig);
+        if (slot != 0xFFFFFFFFu) {
+            let ew = entry_words();
+            let base = slot * ew;
+            nba_entry_put(base, lo, val, live);
+            if (four() != 0u) {
+                nba_entry_put_xz(base, lo, xval, live);
+            }
+        } else {
+            push_nba_sig(sig);
+            if (overflow == 0u) {
+                let ew = entry_words();
+                let base = (nba_len - 1u) * ew;
+                nba_entry_put(base, lo, val, live);
+                if (four() != 0u) {
+                    nba_entry_put_xz(base, lo, xval, live);
+                }
+            }
+        }
+    } else {
+        wput_s(sig, lo, val, live);
+        if (four() != 0u) {
+            wput_s_x(sig, lo, xval, live);
+        }
+    }
+}
+
+// Splice `val` (low `live` bits) at bit `bit` into an NBA entry snapshot, and
+// record the assigned bits in that entry's mask.
+fn nba_entry_put(base: u32, bit: u32, val: u32, live: u32) {
+    let wi = bit / 32u;
+    let bi = bit % 32u;
+    let mb = nba_mask_base(base);
+    let vmask = mask_of(live);
+    let v = val & vmask;
+    if (bi == 0u) {
+        NBA[base + 1u + wi] = (NBA[base + 1u + wi] & ~vmask) | v;
+        NBA[mb + wi] = NBA[mb + wi] | vmask;
+    } else {
+        let rem = 32u - bi;
+        NBA[base + 1u + wi] = (NBA[base + 1u + wi] & ~(vmask << bi)) | (v << bi);
+        NBA[mb + wi] = NBA[mb + wi] | (vmask << bi);
+        if (wi + 1u < P.reg_words) {
+            NBA[base + 1u + wi + 1u] = (NBA[base + 1u + wi + 1u] & ~(vmask >> rem)) | (v >> rem);
+            NBA[mb + wi + 1u] = NBA[mb + wi + 1u] | (vmask >> rem);
+        }
+    }
+}
+
+// Mirror [`nba_entry_put`] on the parallel unknown-mask NBA twin.
+fn nba_entry_put_xz(base: u32, bit: u32, xval: u32, live: u32) {
+    let wi = bit / 32u;
+    let bi = bit % 32u;
+    let mb = nba_mask_base(base);
+    let xmask = mask_of(live);
+    let x = xval & xmask;
+    if (bi == 0u) {
+        nxset(base + 1u + wi, (nxget(base + 1u + wi) & ~xmask) | x);
+        nxset(mb + wi, nxget(mb + wi) | xmask);
+    } else {
+        let rem = 32u - bi;
+        nxset(base + 1u + wi, (nxget(base + 1u + wi) & ~(xmask << bi)) | (x << bi));
+        nxset(mb + wi, nxget(mb + wi) | (xmask << bi));
+        if (wi + 1u < P.reg_words) {
+            nxset(base + 1u + wi + 1u, (nxget(base + 1u + wi + 1u) & ~(xmask >> rem)) | (x >> rem));
+            nxset(mb + wi + 1u, nxget(mb + wi + 1u) | (xmask >> rem));
+        }
+    }
+}
+
+// Fill signal `sig` window `lo..=hi` with the constant fill bit; the NBA twin
+// queues the merged whole-signal snapshot instead of writing the live plane.
+fn wide_range_fill(sig: u32, lo: u32, hi: u32, bit: u32, nba: u32) {
+    let w = hi - lo + 1u;
+    let chunks = (max(w, 1u) + 31u) / 32u;
+    let fill = select(0u, 0xFFFFFFFFu, bit != 0u);
+    if (nba != 0u) {
+        let slot = find_nba(sig);
+        if (slot != 0xFFFFFFFFu) {
+            let ew = entry_words();
+            let base = slot * ew;
+            for (var i: u32 = 0u; i < chunks; i = i + 1u) {
+                let live = min(w - i * 32u, 32u);
+                let bitpos = lo + i * 32u;
+                nba_entry_put(base, bitpos, fill, live);
+                if (four() != 0u) {
+                    nba_entry_put_xz(base, bitpos, 0u, live);
+                }
+            }
+        } else {
+            push_nba_sig(sig);
+            if (overflow == 0u) {
+                let ew = entry_words();
+                let base = (nba_len - 1u) * ew;
+                for (var i: u32 = 0u; i < chunks; i = i + 1u) {
+                    let live = min(w - i * 32u, 32u);
+                    let bitpos = lo + i * 32u;
+                    nba_entry_put(base, bitpos, fill, live);
+                    if (four() != 0u) {
+                        nba_entry_put_xz(base, bitpos, 0u, live);
+                    }
+                }
+            }
+        }
+    } else {
+        var dirty: u32 = 0u;
+        let off = sig_off(sig);
+        for (var i: u32 = 0u; i < chunks; i = i + 1u) {
+            let live = min(w - i * 32u, 32u);
+            let bitpos = lo + i * 32u;
+            let wi = bitpos / 32u;
+            let bi = bitpos % 32u;
+            let crosses = bi + live > 32u;
+            let old0 = S[off + wi];
+            var old1 = 0u;
+            if (crosses) { old1 = S[off + wi + 1u]; }
+            wput_s(sig, bitpos, fill, live);
+            if (four() != 0u) {
+                wput_s_x(sig, bitpos, 0u, live);
+            }
+            if (S[off + wi] != old0) { dirty = 1u; }
+            if (crosses && S[off + wi + 1u] != old1) { dirty = 1u; }
+        }
+        changed = changed | dirty;
+    }
+}
+
+// Queue a dynamic-offset slice store; wide programs snapshot the whole signal,
+// narrow programs queue the merged single word without touching the live plane.
+fn dyn_range_store_nba(sig: u32, lo: u32, val: u32, w: u32, xval: u32) {
+    if (P.reg_words > 0u) {
+        push_nba_sig(sig);
+        if (overflow == 0u) {
+            let base = (nba_len - 1u) * entry_words();
+            nba_entry_put(base, lo, val, w);
+            nba_entry_put_xz(base, lo, xval, w);
+        }
+    } else {
+        let cur = S[sig_off(sig)];
+        let cur_x = sxget(sig_off(sig));
+        let lowmask = mask_of(w) << lo;
+        let merged = (cur & ~lowmask) | ((val & mask_of(w)) << lo);
+        let merged_x = (cur_x & ~lowmask) | ((xval & mask_of(w)) << lo);
+        push_nba(sig, merged, lowmask);
+        push_nba_xz_narrow(sig, merged_x, lowmask);
+    }
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    lane = gid.x;
+    if (lane >= P.n_lanes) {
+        return;
+    }
+    let li0 = lane * 3u;
+    if (lane_info[li0] != ST_OK) {
+        return;
+    }
+    changed = 0u;
+    nba_len = 0u;
+    overflow = 0u;
+    fault_pc = 0u;
+    fail_n = failures[lane * failure_stride()];
+
+    // Stage the lane's initial image in; from here on every read is private.
+    let img = lane * P.sig_stride;
+    for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
+        S[i] = sigs[img + i];
+    }
+    for (var r: u32 = 0u; r < P.n_regs; r = r + 1u) {
+        R[r] = 0u;
+    }
+    for (var word: u32 = 0u; word < P.n_regs * P.reg_words; word = word + 1u) {
+        W[word] = 0u;
+    }
+    if (four() != 0u) {
+        for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
+            SX[i] = sigs_xz[img + i];
+        }
+        for (var r: u32 = 0u; r < P.n_regs; r = r + 1u) {
+            RX[r] = 0u;
+        }
+        for (var word: u32 = 0u; word < P.n_regs * P.reg_words; word = word + 1u) {
+            WX[word] = 0u;
+        }
+        let nba_words = P.nba_cap * entry_words();
+        for (var i: u32 = 0u; i < nba_words; i = i + 1u) {
+            NBAX[i] = 0u;
+        }
+    }
+
+    var status: u32 = lane_info[li0];
+    var fault: u32 = lane_info[li0 + 1u];
+    var cycles: u32 = lane_info[li0 + 2u];
+    var fault_cycle: u32 = cycles;
+
+    for (var c: u32 = 0u; c < P.n_cycles; c = c + 1u) {
+        fault_cycle = cycles + c;
+        nba_len = 0u;
+        let global_cycle = P.base_cycle + c;
+        apply_pokes(global_cycle);
+
+        for (var k: u32 = 0u; k < P.n_clocked; k = k + 1u) {
+            if (P.event_mode != 0u && !block_event_fires(k, global_cycle)) {
+                continue;
+            }
+            let rc = run_block(k);
+            if (rc != ST_OK) {
+                status = rc;
+                fault = fault_pc;
+                cycles = fault_cycle;
+                break;
+            }
+        }
+        if (status != ST_OK) {
+            break;
+        }
+
+        commit_nba();
+
+        var settled = 0u;
+        for (var it: u32 = 0u; it < P.max_settle; it = it + 1u) {
+            changed = 0u;
+            for (var k: u32 = P.n_clocked; k < P.n_blocks; k = k + 1u) {
+                let rc = run_block(k);
+                if (rc != ST_OK) {
+                    status = rc;
+                    fault = fault_pc;
+                    cycles = fault_cycle;
+                    break;
+                }
+            }
+            if (status != ST_OK) {
+                break;
+            }
+            if (changed == 0u) {
+                settled = 1u;
+                break;
+            }
+        }
+        if (status != ST_OK) {
+            break;
+        }
+        if (settled == 0u) {
+            status = ST_SETTLE;
+            cycles = fault_cycle;
+            break;
+        }
+        if (P.event_mode != 0u) {
+            for (var k: u32 = 0u; k < P.n_clocked; k = k + 1u) {
+                update_block_edges(k);
+            }
+        }
+        apply_checks(global_cycle);
+    }
+    if (status == ST_OK) {
+        cycles = cycles + P.n_cycles;
+    }
+
+    for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
+        sigs[img + i] = S[i];
+    }
+    if (four() != 0u) {
+        for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
+            sigs_xz[img + i] = SX[i];
+        }
+    }
+
+    failures[lane * failure_stride()] = fail_n;
+    lane_info[li0] = status;
+    lane_info[li0 + 1u] = fault;
+    lane_info[li0 + 2u] = cycles;
+}

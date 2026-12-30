@@ -5845,6 +5845,7 @@ impl Simulator {
             shortreal_signals,
             signal_type_names,
             time: 0,
+            gpu_time0_prepared: false,
             output: Vec::new(),
             capture_output: true,
             finished: false,

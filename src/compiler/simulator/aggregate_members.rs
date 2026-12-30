@@ -4450,7 +4450,7 @@ impl Simulator {
                 }
             }
         }
-        while i < rest.len() {
+        if i < rest.len() {
             let MemberSel::Member(mname) = &rest[i] else {
                 return None;
             };

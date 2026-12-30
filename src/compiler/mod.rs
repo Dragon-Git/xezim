@@ -11,6 +11,8 @@ pub mod bytecode;
 pub mod dispatch;
 mod fb_scan;
 pub mod fst_sink;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 mod interrupt;
 pub mod jit;
 #[cfg(feature = "jit")]

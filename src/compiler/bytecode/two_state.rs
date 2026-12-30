@@ -1224,7 +1224,7 @@ pub fn ts_real_to_bits(f: f64) -> u64 {
     if r < 0.0 { w.wrapping_neg() } else { w }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 
 pub struct TwoStateBlock {
     pub insns: Vec<TsInsn>,
@@ -1244,6 +1244,12 @@ pub struct TwoStateBlock {
     /// Words per wide register for this block: 0 (none), 2 (widths up to
     /// 128) or 8 (up to 512); selects the wide executor's monomorph.
     pub wide_words: u8,
+    /// Static bit width of every stream register, indexed by register id.
+    /// Zero means the lowering did not assign a width. This is GPU-only
+    /// metadata; the CPU two-state executor keeps its existing hot path.
+    #[cfg(feature = "gpu")]
+    #[serde(default)]
+    pub gpu_reg_widths: Box<[u32]>,
     /// Process-FSM streams only: the stream holds wait opcodes; `vm_to_ts`
     /// maps each four-state pc to its stream index; `wait_regs` lists, per
     /// resume pc, the registers the stream defines there as (reg, width,
@@ -1276,7 +1282,6 @@ pub fn tsx_insn_ok(i: &TsInsn) -> bool {
         TsInsn::Fallback(..)
         | TsInsn::QualViolation(..)
         | TsInsn::QualCheck(..)
-        | TsInsn::DivS { .. }
             | TsInsn::WaitEdge { .. }
             | TsInsn::WaitDelayRaw { .. }
             | TsInsn::WaitDelayInt { .. }
@@ -2667,6 +2672,7 @@ struct TsLoweringState<'a> {
     folded: Option<Vec<Insn>>,
 
     // ---- mutable block state prepared by `new`, consumed by `run` ----
+    fuse: bool,
     out: Vec<TsInsn>,
     rw: Vec<Option<u32>>,
     max_wide: u32,
@@ -2694,6 +2700,25 @@ pub fn lower_two_state(
     array_first_id: &HashMap<Arc<str>, (usize, i64, i64)>,
 ) -> Option<TwoStateBlock> {
     TsLoweringState::new(cb, signal_widths, signal_signed, signal_real, array_first_id)?.run()
+}
+
+/// Same lowering, but with adjacent-pair fusion disabled.
+///
+/// The GPU backend encodes this stream into its own fixed-width instruction
+/// records, so it wants the primitive opcodes: expanding a fused pair on the
+/// device would add work, and every fused opcode it does not encode would
+/// otherwise reject an otherwise-admissible block.
+pub fn lower_two_state_unfused(
+    cb: &CompiledBlock,
+    signal_widths: &[u32],
+    signal_signed: &[bool],
+    signal_real: &[bool],
+    array_first_id: &HashMap<Arc<str>, (usize, i64, i64)>,
+) -> Option<TwoStateBlock> {
+    let mut state =
+        TsLoweringState::new(cb, signal_widths, signal_signed, signal_real, array_first_id)?;
+    state.fuse = false;
+    state.run()
 }
 
 impl<'a> TsLoweringState<'a> {
@@ -2783,6 +2808,7 @@ impl<'a> TsLoweringState<'a> {
         signal_real,
         array_first_id,
         folded,
+        fuse: true,
         out,
         rw,
         max_wide,
@@ -2813,6 +2839,7 @@ impl<'a> TsLoweringState<'a> {
             signal_real,
             array_first_id,
             ref folded,
+            fuse,
             ref mut out,
             ref mut rw,
             mut max_wide,
@@ -7780,7 +7807,14 @@ impl<'a> TsLoweringState<'a> {
     if !has_wait {
         // Fusion re-indexes the stream; a wait-bearing stream keeps its
         // four-state index map exact instead.
-        fuse_ts_pairs(out);
+        // The GPU backend lowerer asks for the UNFUSED stream: a fused pair is
+        // a whole-block-local optimisation for the CPU dispatch loop, and
+        // expanding it on the device would cost more than the interpreter's
+        // saved dispatch. Keeping the primitives also keeps the device opcode
+        // set (and therefore its differential tests) small.
+        if fuse {
+            fuse_ts_pairs(out);
+        }
     }
     // Loop back-edges poll Ctrl-C (see `TsInsn::JmpPoll`). In place, so no
     // index moves; nothing after this point re-reads branch targets.
@@ -7856,6 +7890,8 @@ impl<'a> TsLoweringState<'a> {
         } else {
             2
         },
+        #[cfg(feature = "gpu")]
+        gpu_reg_widths: rw.iter().map(|w| w.unwrap_or(0)).collect(),
         has_wait,
         tsx,
         vm_to_ts: if has_wait {

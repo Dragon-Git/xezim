@@ -228,6 +228,25 @@ impl Simulator {
         advise(self.packed.data(), "packed_arena", stats);
     }
 
+    /// Drain only the time-zero active/NBA regions used as the GPU seed.
+    ///
+    /// A zero-time simulation has no event-loop iterations, so immediate
+    /// `initial` assignments and time-zero combinational settle do not
+    /// otherwise reach `signal_table`. This does not advance to delayed
+    /// events or the first clock edge.
+    pub fn prepare_gpu_time_zero(&mut self) {
+        if self.gpu_time0_prepared
+            || self.time != 0
+            || !self.compiled
+            || !self.compile_errors.is_empty()
+        {
+            return;
+        }
+        self.gpu_time0_prepared = true;
+        let _active_sim = ActiveSimGuard::enter(self as *mut Simulator);
+        self.run_events_until(0);
+    }
+
     pub fn simulate(&mut self) {
         if !self.compiled {
             self.compile();

@@ -1056,6 +1056,8 @@ mod coverage_option_access;
 mod coverage_with_warning;
 mod dpi_imports;
 mod edges;
+#[cfg(feature = "gpu")]
+mod gpu_extract;
 mod enum_receivers;
 mod event_waiters;
 mod event_loop;
@@ -1732,6 +1734,11 @@ pub struct Simulator {
     /// denied block with a single array read.
     edge_iff_denied: Vec<bool>,
     pub time: u64,
+    /// Whether the GPU extractor has drained the time-zero active region.
+    /// GPU admission needs the initial image after immediate `initial`
+    /// assignments and time-zero combinational settle, without advancing to
+    /// the first delayed event.
+    gpu_time0_prepared: bool,
     pub output: Vec<SimOutput>,
     capture_output: bool,
     pub finished: bool,

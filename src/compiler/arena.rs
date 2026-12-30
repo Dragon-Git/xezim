@@ -127,6 +127,7 @@ impl Arena {
     /// # Panics
     /// Panics if there's not enough space in the arena.
     #[inline]
+    #[allow(clippy::mut_from_ref)]
     pub fn alloc<T>(&self, value: T) -> &mut T {
         let ptr = self.alloc_for::<T>(1).as_ptr();
         // SAFETY: the slot is aligned, exclusive, and initialized before
@@ -147,6 +148,7 @@ impl Arena {
     /// Reserve a slice whose elements can be initialized with
     /// [`MaybeUninit::write`].
     #[inline]
+    #[allow(clippy::mut_from_ref)]
     pub fn alloc_slice<T>(&self, len: usize) -> &mut [MaybeUninit<T>] {
         let ptr = self.alloc_for::<MaybeUninit<T>>(len);
         // SAFETY: the slots are disjoint and MaybeUninit permits uninitialized bytes.
@@ -155,6 +157,7 @@ impl Arena {
 
     /// Allocate a slice and initialize with a value.
     #[inline]
+    #[allow(clippy::mut_from_ref)]
     pub fn alloc_slice_init<T: Clone>(&self, len: usize, value: T) -> &mut [T] {
         let slice = self.alloc_slice::<T>(len);
         for item in slice.iter_mut() {

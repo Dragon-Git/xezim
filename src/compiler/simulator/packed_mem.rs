@@ -255,6 +255,24 @@ impl PackedMem {
         self.segs.len()
     }
 
+    /// Segment metadata for the GPU backend: `(count, width, value mask, X/Z mask)`.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn segment(&self, idx: usize) -> Option<(usize, u32, u32, u64)> {
+        let seg = self.segs.get(idx)?;
+        Some((seg.count, seg.width, seg.vmask as u32, seg.xmask))
+    }
+
+    /// Arena cell id for segment `idx` and local `off`, when inside the segment.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn cell_id(&self, idx: usize, off: usize) -> Option<usize> {
+        let seg = self.segs.get(idx)?;
+        if off >= seg.count {
+            None
+        } else {
+            Some(PACKED_BASE | (idx << PACKED_SEG_SHIFT) | off)
+        }
+    }
+
     pub(super) fn reserve(&mut self, bytes: usize) {
         self.data.reserve(bytes);
     }
@@ -297,6 +315,52 @@ impl PackedMem {
                 seg.width as u32,
             ),
             None => (0, 1, 1),
+        }
+    }
+
+    /// Raw cell contents split into little-endian GPU `u32` words, with the
+    /// X/Z plane returned word-for-word as a parallel `Vec<u32>`. Returns
+    /// `(value words, xz words, width)`. The mask plane mirrors the value
+    /// plane: one mask `u32` per value `u32`.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn raw_words_xz(&self, id: usize) -> (Vec<u32>, Vec<u32>, u32) {
+        match self.locate(id) {
+            Some((seg, at)) => {
+                let words64 = seg.width.div_ceil(64) as usize;
+                let mut values = Vec::with_capacity(words64 * 2);
+                let mut xz = Vec::with_capacity(words64 * 2);
+                for i in 0..words64 {
+                    let value = self.load8(at + i * 8);
+                    let mask = self.load8(at + seg.plane as usize + i * 8);
+                    values.push(value as u32);
+                    values.push((value >> 32) as u32);
+                    xz.push(mask as u32);
+                    xz.push((mask >> 32) as u32);
+                }
+                (values, xz, seg.width)
+            }
+            None => (vec![0], vec![0], 1),
+        }
+    }
+
+    /// Raw cell contents split into little-endian GPU `u32` words. Returns
+    /// `(value words, width, has_xz)`; this copies only multi-word cells.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn raw_words(&self, id: usize) -> (Vec<u32>, u32, bool) {
+        match self.locate(id) {
+            Some((seg, at)) => {
+                let words64 = seg.width.div_ceil(64) as usize;
+                let mut values = Vec::with_capacity(words64 * 2);
+                let mut xz = 0u64;
+                for i in 0..words64 {
+                    let value = self.load8(at + i * 8);
+                    xz |= self.load8(at + seg.plane as usize + i * 8);
+                    values.push(value as u32);
+                    values.push((value >> 32) as u32);
+                }
+                (values, seg.width, xz != 0)
+            }
+            None => (vec![0], 1, true),
         }
     }
 

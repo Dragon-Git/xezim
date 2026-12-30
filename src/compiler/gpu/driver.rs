@@ -1,0 +1,1403 @@
+//! wgpu device plumbing for the optional regression backend.
+//!
+//! Compute-only: no surface, window, or swapchain is ever created, so the
+//! backend works headless over Metal or Vulkan. The device is created lazily
+//! once per process and reused across batches; a failing adapter probe is a
+//! hard, reported error rather than a silent fallback to the CPU.
+//!
+//! # Data movement
+//!
+//! Per dispatch the host uploads the program (immutable for the life of the
+//! batch), the per-lane initial signal image, and the run parameters, then
+//! reads back the final signal image and per-lane status. That is two
+//! transfers per chunk, independent of cycle count, which is what makes the
+//! backend worth running at all: the amortisation knob is `chunk_cycles`,
+//! not shader occupancy.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use super::commands::{CheckFailure, Command};
+use super::ir::{
+    Block, DEFAULT_MAX_LANES, HOST_BATCH_WORDS, INSN_WORDS, MAX_BATCH_CYCLES, NBA_CAP,
+    MAX_REGS, MAX_SIG_WORDS, MAX_SIGS, MAX_WIDTH, PRIVATE_NBA_WORDS, PRIVATE_SIG_WORDS,
+    PRIVATE_WREG_WORDS, Program,
+};
+use super::Design;
+
+/// Words in one lane's checker-failure record in the command ABI.
+const FAILURE_WORDS: u32 = 6;
+
+/// Status word values, mirrored from `shader.wgsl`.
+pub const ST_OK: u32 = 0;
+pub const ST_FAULT: u32 = 1;
+pub const ST_SETTLE: u32 = 2;
+pub const ST_NBA_OVERFLOW: u32 = 3;
+pub const ST_DIVERGED: u32 = 4;
+
+pub const DEFAULT_WORKGROUP: u32 = 64;
+
+#[derive(Debug)]
+pub enum GpuError {
+    NoAdapter(String),
+    Device(String),
+    Shader(String),
+    Limits(String),
+    Rejected(String),
+    Empty(&'static str),
+}
+
+impl std::fmt::Display for GpuError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GpuError::NoAdapter(m) => write!(f, "no usable GPU adapter: {m}"),
+            GpuError::Device(m) => write!(f, "GPU device creation failed: {m}"),
+            GpuError::Shader(m) => write!(f, "GPU shader/pipeline error: {m}"),
+            GpuError::Limits(m) => write!(f, "GPU resource limit: {m}"),
+            GpuError::Rejected(m) => write!(f, "GPU design rejected: {m}"),
+            GpuError::Empty(m) => write!(f, "GPU batch rejected: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for GpuError {}
+
+fn validate_workgroup(workgroup: u32, max_invocations: u32) -> Result<(), GpuError> {
+    if workgroup == 0 || !workgroup.is_power_of_two() || workgroup > max_invocations {
+        return Err(GpuError::Limits(format!(
+            "workgroup size {workgroup} must be a power of two up to the device limit {max_invocations}"
+        )));
+    }
+    Ok(())
+}
+
+/// Adapter identity, reported so a performance number is never detached from
+/// the device it came from.
+#[derive(Clone, Debug)]
+pub struct AdapterInfo {
+    pub name: String,
+    pub backend: String,
+    pub device_type: String,
+    pub max_storage_buffer: u64,
+    pub max_compute_invocations: u32,
+}
+
+struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    info: AdapterInfo,
+    init_time: Duration,
+    /// Cached pipeline objects keyed by placement and workgroup size. The two
+    /// kernel sources are constant strings, the bind-group layout entry array is
+    /// fixed, and the compute entry point is `main` for both, so the shader
+    /// module, bind-group layout, pipeline layout and pipeline are identical
+    /// across batches with the same key. Nothing program-shaped enters it: the
+    /// layout never carries per-program descriptors, and buffers are bound
+    /// fresh per batch.
+    pipelines: std::sync::Mutex<PipelineCache>,
+}
+
+/// Compiled pipeline objects reused across batches with the same placement and
+/// workgroup size; a miss builds the full chain once, a hit reuses the cached
+/// [`PlacedPipeline`]. Cloned through `Arc` so batch-side references outlive the
+/// cache guard.
+struct PipelineCache {
+    slots: HashMap<(Placement, u32), Option<Arc<PlacedPipeline>>>,
+}
+
+struct PlacedPipeline {
+    _module: wgpu::ShaderModule,
+    _bgl: wgpu::BindGroupLayout,
+    _layout: wgpu::PipelineLayout,
+    pipeline: wgpu::ComputePipeline,
+}
+
+impl PipelineCache {
+    fn slot(
+        &mut self,
+        placement: Placement,
+        workgroup: u32,
+    ) -> &mut Option<Arc<PlacedPipeline>> {
+        self.slots.entry((placement, workgroup)).or_insert(None)
+    }
+}
+
+static GPU: OnceLock<Result<Gpu, String>> = OnceLock::new();
+
+fn gpu() -> Result<&'static Gpu, GpuError> {
+    let cell = GPU.get_or_init(|| {
+        let init_start = Instant::now();
+        pollster::block_on(async {
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    force_fallback_adapter: false,
+                    compatible_surface: None,
+                    apply_limit_buckets: false,
+                })
+                .await
+                .map_err(|e| format!("request_adapter: {e}"))?;
+            let ai = adapter.get_info();
+            // wgpu's default limits cap storage buffers below what a real
+            // multi-lane batch needs; take the adapter's own compute limits
+            // and only raise what this backend actually indexes.
+            let limits = adapter.limits();
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("xezim-gpu"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: limits.clone(),
+                    default_queue: wgpu::QueueDescriptor::default(),
+                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                    trace: wgpu::Trace::Off,
+                })
+                .await
+                .map_err(|e| format!("request_device: {e}"))?;
+            Ok(Gpu {
+                device,
+                queue,
+                info: AdapterInfo {
+                    name: ai.name,
+                    backend: format!("{:?}", ai.backend),
+                    device_type: format!("{:?}", ai.device_type),
+                    max_storage_buffer: limits.max_storage_buffer_binding_size as u64,
+                    max_compute_invocations: limits.max_compute_invocations_per_workgroup,
+                },
+                init_time: init_start.elapsed(),
+                pipelines: std::sync::Mutex::new(PipelineCache {
+                    slots: HashMap::new(),
+                }),
+            })
+        })
+    });
+    match cell {
+        Ok(g) => Ok(g),
+        Err(e) => {
+            if e.starts_with("request_adapter") {
+                Err(GpuError::NoAdapter(e.clone()))
+            } else {
+                Err(GpuError::Device(e.clone()))
+            }
+        }
+    }
+}
+
+/// Probe the adapter without running anything. Used by tests and by the CLI's
+/// capability report so an explicit GPU request fails loudly.
+pub fn adapter_info() -> Result<AdapterInfo, GpuError> {
+    gpu().map(|g| g.info.clone())
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Params {
+    n_lanes: u32,
+    n_cycles: u32,
+    n_blocks: u32,
+    n_insns: u32,
+    n_regs: u32,
+    n_sigs: u32,
+    nba_cap: u32,
+    max_settle: u32,
+    n_clocked: u32,
+    base_cycle: u32,
+    sig_stride: u32,
+    reg_words: u32,
+    mem_stride: u32,
+    n_commands: u32,
+    n_checks: u32,
+    // Runtime-only dispatch flag: 1 when the program carries an unknown-mask
+    // plane. This uniform record is host→kernel per dispatch; it is not part
+    // of the cached program record, so adding it does not change
+    // [`super::ir::ABI_VERSION`] or the two-state `program_hash`.
+    four_state: u32,
+    /// 1 when clock/reset events are evaluated per block. The legacy path runs
+    /// every clocked block once per tick and does not index edge_state.
+    event_mode: u32,
+}
+
+/// Outcome of one lane after the chunked run finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaneOutcome {
+    pub status: u32,
+    pub fault_pc: u32,
+    pub cycles: u32,
+}
+
+impl LaneOutcome {
+    pub fn is_ok(&self) -> bool {
+        self.status == ST_OK
+    }
+
+    pub fn describe(&self) -> &'static str {
+        match self.status {
+            ST_OK => "ok",
+            ST_FAULT => "fault (bad opcode, divide by zero, or hostile index)",
+            ST_SETTLE => "combinational logic did not settle",
+            ST_NBA_OVERFLOW => "nonblocking queue overflow",
+            ST_DIVERGED => "instruction budget exhausted inside one block",
+            _ => "unknown status",
+        }
+    }
+}
+
+/// Wall-clock accounting for one batch. Phase durations are host-side, so the
+/// dispatch phase ends when submissions are enqueued; actual device execution
+/// before the next readback poll appears in [`BatchTiming::readback`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BatchTiming {
+    /// Adapter/device creation on the first process-wide `gpu()` call.
+    pub init: Duration,
+    /// Shader module, bind-group layout, pipeline layout and pipeline creation.
+    /// Measured only on a cache miss; cached placements reuse the process-wide
+    /// pipeline and record a near-zero hit in this phase.
+    pub pipeline: Duration,
+    /// Whether the batch reused a cached pipeline for this placement rather
+    /// than building a fresh module, layout and compute pipeline.
+    pub pipeline_hit: bool,
+    /// Host image preparation and input buffer initialization.
+    pub upload: Duration,
+    /// Chunk command-encoder creation, pass configuration and submission.
+    pub dispatch: Duration,
+    /// Readback copy submission, device poll/map and result parsing.
+    pub readback: Duration,
+    /// Whole batch after admission validation; includes every phase above.
+    pub total: Duration,
+}
+
+/// Result of a batch run: the final signal image for every lane plus its
+/// status.
+pub struct BatchResult {
+    pub lanes: Vec<LaneOutcome>,
+    /// `lanes * sig_stride` words, lane-major (one `u32` word per signal bit chunk).
+    pub signals: Vec<u32>,
+    /// Words in one lane's signal image (`Program::sig_stride`).
+    pub sig_stride: u32,
+    /// `lanes * mem_stride` words, lane-major packed RAM image.
+    pub mem: Vec<u32>,
+    /// Words in one lane's RAM image (`Program::mem_stride`).
+    pub mem_stride: u32,
+    /// Checker failures recorded for each lane, in command order.
+    pub check_failures: Vec<Vec<CheckFailure>>,
+    /// Parallel unknown-mask mirror of [`BatchResult::signals`]; `None` on the
+    /// two-state path, where no mask plane is allocated, uploaded or read back.
+    pub signals_xz: Option<Vec<u32>>,
+    /// Parallel unknown-mask mirror of [`BatchResult::mem`]; `None` two-state.
+    pub mem_xz: Option<Vec<u32>>,
+    /// Host-side cold/warm batch phase timings.
+    pub timing: BatchTiming,
+}
+
+impl BatchResult {
+    pub fn lane_signals(&self, lane: usize) -> &[u32] {
+        let n = self.sig_stride as usize;
+        &self.signals[lane * n..(lane + 1) * n]
+    }
+
+    pub fn lane_mem(&self, lane: usize) -> &[u32] {
+        let n = self.mem_stride as usize;
+        &self.mem[lane * n..(lane + 1) * n]
+    }
+}
+
+/// Run `lanes` independent instances of `program` for `cycles` cycles each.
+///
+/// `init` supplies each lane's initial signal image (`n_sigs` words); missing
+/// lanes start from zero. `chunk_cycles` bounds one dispatch so a long run
+/// cannot trip a driver watchdog and so progress is observable.
+/// Where a lane keeps its architectural state, register window and NBA queue.
+///
+/// The two kernels are the same interpreter with one mechanism swapped, so they
+/// exist only to be compared: `Private` is the fast-per-access baseline,
+/// `Memory` trades dependent-read latency for a tiny per-thread footprint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Placement {
+    /// Per-lane copies in private memory, staged in and written back once.
+    Private,
+    /// No copy: `lane * stride` slices of the storage buffers, accessed in place.
+    Memory,
+}
+
+impl Placement {
+    fn source(self) -> &'static str {
+        match self {
+            Placement::Private => super::SHADER,
+            Placement::Memory => super::SHADER_MEM,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Placement::Private => "private",
+            Placement::Memory => "memory",
+        }
+    }
+}
+
+pub fn run_batch(
+    program: &Program,
+    init: &[Vec<u32>],
+    lanes: u32,
+    cycles: u32,
+    chunk_cycles: u32,
+) -> Result<(BatchResult, AdapterInfo), GpuError> {
+    run_batch_with_workgroup(program, init, lanes, cycles, chunk_cycles, DEFAULT_WORKGROUP)
+}
+
+/// [`run_batch`] with an explicit workgroup size for occupancy A/B measurements.
+/// The default [`DEFAULT_WORKGROUP`] is unchanged; this does not alter program
+/// semantics, buffer bindings or per-instruction state.
+pub fn run_batch_with_workgroup(
+    program: &Program,
+    init: &[Vec<u32>],
+    lanes: u32,
+    cycles: u32,
+    chunk_cycles: u32,
+    workgroup: u32,
+) -> Result<(BatchResult, AdapterInfo), GpuError> {
+    let placement = if program.mem_stride > 0 {
+        Placement::Memory
+    } else if private_fits(program) {
+        Placement::Private
+    } else {
+        Placement::Memory
+    };
+    run_batch_with_commands_and_workgroup(
+        program,
+        init,
+        lanes,
+        cycles,
+        chunk_cycles,
+        placement,
+        &[],
+        workgroup,
+    )
+}
+
+/// Dispatch an admitted [`Design`]. Unlike [`run_batch`], this refuses designs
+/// carrying block rejections or program-local metadata over the kernel limits.
+pub fn run_design(
+    design: &Design,
+    init: &[Vec<u32>],
+    lanes: u32,
+    cycles: u32,
+    chunk_cycles: u32,
+) -> Result<(BatchResult, AdapterInfo), GpuError> {
+    if let Some(err) = design.admission_error() {
+        return Err(GpuError::Rejected(err));
+    }
+    run_batch(&design.program, init, lanes, cycles, chunk_cycles)
+}
+
+/// `run_batch` with an explicit state placement; see [`Placement`].
+pub fn run_batch_with(
+    program: &Program,
+    init: &[Vec<u32>],
+    lanes: u32,
+    cycles: u32,
+    chunk_cycles: u32,
+    placement: Placement,
+) -> Result<(BatchResult, AdapterInfo), GpuError> {
+    run_batch_with_commands_and_workgroup(
+        program,
+        init,
+        lanes,
+        cycles,
+        chunk_cycles,
+        placement,
+        &[],
+        DEFAULT_WORKGROUP,
+    )
+}
+
+/// [`run_batch_with`] with cycle-ordered Poke/Check commands shared by all lanes.
+pub fn run_batch_with_commands(
+    program: &Program,
+    init: &[Vec<u32>],
+    lanes: u32,
+    cycles: u32,
+    chunk_cycles: u32,
+    placement: Placement,
+    commands: &[Command],
+) -> Result<(BatchResult, AdapterInfo), GpuError> {
+    run_batch_with_commands_and_workgroup(
+        program,
+        init,
+        lanes,
+        cycles,
+        chunk_cycles,
+        placement,
+        commands,
+        DEFAULT_WORKGROUP,
+    )
+}
+
+/// [`run_batch_with_commands`] with an explicit workgroup size.
+pub fn run_batch_with_commands_and_workgroup(
+    program: &Program,
+    init: &[Vec<u32>],
+    lanes: u32,
+    cycles: u32,
+    chunk_cycles: u32,
+    placement: Placement,
+    commands: &[Command],
+    workgroup: u32,
+) -> Result<(BatchResult, AdapterInfo), GpuError> {
+    if let Err(err) = program.validate() {
+        return Err(GpuError::Rejected(err));
+    }
+    if let Err(err) = super::commands::validate(program, commands, cycles) {
+        return Err(GpuError::Rejected(err));
+    }
+    if lanes == 0 || cycles == 0 || chunk_cycles == 0 {
+        return Err(GpuError::Empty("zero lanes, cycles, or chunk cycles"));
+    }
+    if lanes > DEFAULT_MAX_LANES {
+        return Err(GpuError::Limits(format!(
+            "{lanes} lanes exceed the batch default of {DEFAULT_MAX_LANES} lanes"
+        )));
+    }
+    if cycles > MAX_BATCH_CYCLES {
+        return Err(GpuError::Limits(format!(
+            "{cycles} cycles exceed the batch limit of {MAX_BATCH_CYCLES} cycles"
+        )));
+    }
+    if init.len() > lanes as usize {
+        return Err(GpuError::Empty("more initial lane images than requested lanes"));
+    }
+    if program.blocks.is_empty() {
+        return Err(GpuError::Empty("program has no blocks"));
+    }
+    if let Some((index, bad)) = program
+        .signals
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.width > MAX_WIDTH || s.words > MAX_SIG_WORDS)
+    {
+        return Err(GpuError::Limits(format!(
+            "signal #{index}: width {} exceeds {MAX_WIDTH} or word count {} exceeds {MAX_SIG_WORDS}",
+            bad.width, bad.words
+        )));
+    }
+    let n_sigs = program.signals.len() as u32;
+    let sig_stride = program.sig_stride;
+    let wreg_stride = program.wreg_stride();
+    let entry_words = program.nba_entry_words();
+    // The private-memory kernel keeps a lane's whole image, register window and
+    // NBA queue in per-thread arrays; those array bounds are explicit placement
+    // limits, never truncations. The device-memory kernel has no per-thread
+    // arrays, so its only bound is the adapter's storage-buffer size checked below.
+    if placement == Placement::Private && program.mem_stride > 0 {
+        return Err(GpuError::Limits(
+            "packed RAM programs must use the device-memory placement".into(),
+        ));
+    }
+    if placement == Placement::Private && !private_fits(program) {
+        if n_sigs > MAX_SIGS {
+            return Err(GpuError::Limits(format!(
+                "{n_sigs} signals exceed the kernel's private image ({MAX_SIGS} signals)"
+            )));
+        }
+        if program.num_regs > MAX_REGS {
+            return Err(GpuError::Limits(format!(
+                "{} registers per lane exceed the kernel's private window ({MAX_REGS} regs)",
+                program.num_regs
+            )));
+        }
+        if sig_stride > PRIVATE_SIG_WORDS {
+            return Err(GpuError::Limits(format!(
+                "{sig_stride} signal words exceed the kernel's private image ({PRIVATE_SIG_WORDS} words)"
+            )));
+        }
+        if wreg_stride > PRIVATE_WREG_WORDS {
+            return Err(GpuError::Limits(format!(
+                "{wreg_stride} wide-bank words exceed the kernel's private image ({PRIVATE_WREG_WORDS} words)"
+            )));
+        }
+        let nba_words = program.nba_cap * program.nba_entry_words();
+        if nba_words > PRIVATE_NBA_WORDS {
+            return Err(GpuError::Limits(format!(
+                "{nba_words} NBA words exceed the kernel's private queue ({PRIVATE_NBA_WORDS} words)"
+            )));
+        }
+        return Err(GpuError::Limits(format!(
+            "NBA capacity {} exceeds the kernel's private queue ({NBA_CAP} entries)",
+            program.nba_cap
+        )));
+    }
+    let n_blocks = program.blocks.len() as u32;
+    let n_clocked = program.blocks.iter().filter(|b| is_clocked(b)).count() as u32;
+    if n_clocked
+        != program
+            .blocks
+            .iter()
+            .take(n_clocked as usize)
+            .filter(|b| is_clocked(b))
+            .count() as u32
+    {
+        return Err(GpuError::Empty(
+            "blocks are not ordered clocked-first; the shader assumes that layout",
+        ));
+    }
+
+    // Host allocations are checked before opening the adapter. The lane signal
+    // and RAM images are the only per-lane host Vecs; register/NBA state lives
+    // in device buffers and is checked against adapter limits below.
+    let command_words: Vec<u32> = commands.iter().flat_map(Command::words).collect();
+    let n_checks = commands
+        .iter()
+        .filter(|command| matches!(command, Command::Check { .. }))
+        .count() as u32;
+    let failure_stride = 1 + n_checks * FAILURE_WORDS;
+    let host_xz_lane_words = if program.four_state {
+        program.sig_xz_stride() as u64
+            + program.narrow_reg_xz_words() as u64
+            + program.wreg_xz_stride() as u64
+            + program.mem_xz_stride() as u64
+            + program.nba_stride() as u64
+    } else {
+        0
+    };
+    let event_mode = program.event_mode();
+    // Legacy programs bind only the one-word dummy edge buffer and never
+    // index it, so its size must not participate in host/device limits.
+    let edge_words = if event_mode {
+        program.edge_state_words()
+    } else {
+        0
+    };
+    let host_edge_lane_words = edge_words as u64;
+    let host_lane_words = program.sig_stride as u64
+        + program.mem_stride as u64
+        + failure_stride as u64
+        + host_xz_lane_words
+        + host_edge_lane_words;
+    let host_pool_words = program.insns.len() as u64 * INSN_WORDS as u64
+        + program.blocks.len() as u64 * 6
+        + program.const_words.len() as u64
+        + program.jump_words.len() as u64
+        + program.elem_words.len() as u64
+        + program.signals.len() as u64 * 2
+        + program.mem_segs.len() as u64 * 4
+        + command_words.len() as u64;
+    let host_words = lanes as u64 * host_lane_words + host_pool_words;
+    if host_words > HOST_BATCH_WORDS {
+        return Err(GpuError::Limits(format!(
+            "host batch needs {host_words} words, above the {HOST_BATCH_WORDS}-word budget"
+        )));
+    }
+    let batch_start = Instant::now();
+    let g = gpu()?;
+    validate_workgroup(workgroup, g.info.max_compute_invocations)?;
+
+    // Storage-buffer sizing: refuse rather than silently truncate lanes.
+    let words = |bytes: u64| bytes / 4;
+    let limit_words = words(g.info.max_storage_buffer);
+    let need_sigs = lanes as u64 * sig_stride as u64;
+    let need_regs = lanes as u64 * program.num_regs as u64;
+    let need_wregs = lanes as u64 * wreg_stride as u64;
+    let need_nba = lanes as u64 * program.nba_cap as u64 * entry_words as u64;
+    let need_insn = program.insn_words().len() as u64;
+    let need_block = program.block_words().len() as u64;
+    let need_const = program.const_words.len() as u64;
+    let need_jump = program.jump_words.len() as u64;
+    let need_elem = program.elem_words.len() as u64;
+    let need_mem_meta = program.mem_segs.len() as u64 * 4u64;
+    let need_mem = lanes as u64 * program.mem_stride as u64;
+    let need_meta = n_sigs as u64 * 2u64;
+    let need_commands = command_words.len() as u64;
+    let need_failures = lanes as u64 * failure_stride as u64;
+    let need_sigs_xz = lanes as u64 * program.sig_xz_stride() as u64;
+    let need_regs_xz = lanes as u64 * program.narrow_reg_xz_words() as u64;
+    let need_wregs_xz = lanes as u64 * program.wreg_xz_stride() as u64;
+    let need_mem_xz = lanes as u64 * program.mem_xz_stride() as u64;
+    let need_nba_xz = lanes as u64 * program.nba_stride() as u64;
+    let need_edge = lanes as u64 * edge_words as u64;
+    for (what, need) in [
+        ("signals", need_sigs),
+        ("registers", need_regs),
+        ("wide registers", need_wregs),
+        ("nba", need_nba),
+        ("instructions", need_insn),
+        ("blocks", need_block),
+        ("signal metadata", need_meta),
+        ("constant pool", need_const),
+        ("jump table", need_jump),
+        ("element pool", need_elem),
+        ("RAM metadata", need_mem_meta),
+        ("packed RAM", need_mem),
+        ("command records", need_commands),
+        ("checker failures", need_failures),
+        ("signal unknown masks", need_sigs_xz),
+        ("register unknown masks", need_regs_xz),
+        ("wide register unknown masks", need_wregs_xz),
+        ("RAM unknown masks", need_mem_xz),
+        ("nba unknown masks", need_nba_xz),
+        ("edge event state", need_edge),
+    ] {
+        if need > limit_words {
+            return Err(GpuError::Limits(format!(
+                "{what}: need {need} words, adapter allows {limit_words}"
+            )));
+        }
+    }
+
+    let insns = program.insn_words();
+    let blocks = program.block_words();
+    let mem_stride = program.mem_stride;
+    let mut meta_words: Vec<u32> = Vec::with_capacity(n_sigs as usize * 2);
+    for meta in &program.signals {
+        meta_words.push(meta.offset);
+        meta_words.push(meta.words);
+    }
+    let mut mem_meta_words: Vec<u32> = Vec::with_capacity(program.mem_segs.len() * 4);
+    for seg in &program.mem_segs {
+        mem_meta_words.extend_from_slice(&[seg.base, seg.count, seg.width, seg.mask]);
+    }
+    let mut mem_image = vec![0u32; lanes as usize * mem_stride as usize];
+    for lane in 0..lanes as usize {
+        let base = lane * mem_stride as usize;
+        mem_image[base..base + program.mem_init.len()].copy_from_slice(&program.mem_init);
+    }
+    // Unknown-mask plane mirrors. Two-state: every plane stays a one-word zero
+    // dummy bound to the matching binding; the per-lane arrays below are empty.
+    let mut sig_xz_image: Vec<u32> = Vec::new();
+    let mut mem_xz_image: Vec<u32> = Vec::new();
+    if program.four_state {
+        sig_xz_image = vec![0u32; lanes as usize * program.sig_xz_stride() as usize];
+        for lane in 0..lanes as usize {
+            let base = lane * program.sig_xz_stride() as usize;
+            sig_xz_image[base..base + program.sig_xz_init.len()]
+                .copy_from_slice(&program.sig_xz_init);
+        }
+        mem_xz_image = vec![0u32; lanes as usize * program.mem_xz_stride() as usize];
+        for lane in 0..lanes as usize {
+            let base = lane * program.mem_xz_stride() as usize;
+            mem_xz_image[base..base + program.mem_xz_init.len()]
+                .copy_from_slice(&program.mem_xz_init);
+        }
+    }
+
+    // Compiled shader module, bind-group layout, pipeline layout and pipeline
+    // are cached by placement and workgroup size (see [`PipelineCache`]). The
+    // cached objects are device-global and outlive every batch; batch buffers
+    // and the bind group are still created below per dispatch. The `pipeline`
+    // timing covers only a cache miss, so the cold sample still shows one-off
+    // pipeline creation.
+    let workgroup_marker = format!("@workgroup_size({workgroup})");
+    let wgsl_source = placement
+        .source()
+        .replacen("@workgroup_size(64)", &workgroup_marker, 1);
+    if !wgsl_source.contains(&workgroup_marker) {
+        return Err(GpuError::Shader(format!(
+            "workgroup size marker not found in {} kernel",
+            placement.label()
+        )));
+    }
+    let pipeline_start = Instant::now();
+    // The cached objects live on the `'static` device Gpu; an `Arc` clone
+    // carries the handle out of the mutex guard instead of borrowing through it.
+    let (cached, pipeline_hit): (Arc<PlacedPipeline>, bool) = {
+        let mut cache = g.pipelines.lock().expect("pipeline cache lock");
+        match cache.slot(placement, workgroup) {
+            Some(cached) => (cached.clone(), true),
+            slot @ None => {
+            let module = g.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(match placement {
+                    Placement::Private => "xezim-gpu-interp-private",
+                    Placement::Memory => "xezim-gpu-interp-memory",
+                }),
+                source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
+            });
+
+            let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: if read_only {
+                        wgpu::BufferBindingType::Storage { read_only: true }
+                    } else {
+                        wgpu::BufferBindingType::Storage { read_only: false }
+                    },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            };
+            let bgl = g
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("xezim-gpu-bgl"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        storage(1, true),
+                        storage(2, true),
+                        storage(3, false),
+                        storage(4, false),
+                        storage(5, false),
+                        storage(6, false),
+                        storage(7, false),
+                        storage(8, true),
+                        storage(9, true),
+                        storage(10, true),
+                        storage(11, true),
+                        storage(12, true),
+                        storage(13, false),
+                        storage(14, true),
+                        storage(15, false),
+                        // Unknown-mask (X/Z) plane mirrors, Memory kernel only.
+                        // On the two-state path these bindings point at a
+                        // one-word zero dummy; no mask plane is allocated,
+                        // uploaded or read back.
+                        storage(16, false),
+                        storage(17, false),
+                        storage(18, false),
+                        storage(19, false),
+                        storage(20, false),
+                        // Per-lane previous LSB bitmap for clock/reset events.
+                        // Legacy programs bind a one-word dummy and never index it.
+                        storage(21, false),
+                    ],
+                });
+            let layout = g
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("xezim-gpu-pl"),
+                    bind_group_layouts: &[Some(&bgl)],
+                    immediate_size: 0,
+                });
+            let pipeline = g
+                .device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("xezim-gpu-pipeline"),
+                    layout: Some(&layout),
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+            slot.replace(Arc::new(PlacedPipeline {
+                _module: module,
+                _bgl: bgl,
+                _layout: layout,
+                pipeline,
+            }));
+            (slot.clone().expect("cached pipeline"), false)
+        }
+    }
+    };
+    let pipeline = &cached.pipeline;
+    let pipeline_time = pipeline_start.elapsed();
+
+    let upload_start = Instant::now();
+    use wgpu::util::DeviceExt;
+    let buf = |label: &str, data: &[u32]| {
+        g.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(data),
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+            })
+    };
+
+    let insn_buf = buf("xezim-insns", &insns);
+    let block_buf = buf("xezim-blocks", &blocks);
+
+    // Lane state lives in one buffer that survives across chunks.
+    let mut sig_image = vec![0u32; lanes as usize * sig_stride as usize];
+    for (lane, image) in init.iter().enumerate().take(lanes as usize) {
+        let n = image.len().min(sig_stride as usize);
+        let base = lane * sig_stride as usize;
+        sig_image[base..base + n].copy_from_slice(&image[..n]);
+    }
+    // Apply each signal's per-word width mask so a lane started from a wide
+    // literal still begins in-domain: top word masked, higher words cleared.
+    for lane in 0..lanes as usize {
+        let base = lane * sig_stride as usize;
+        for meta in &program.signals {
+            for word in 0..meta.words {
+                let live = meta.width - (meta.words - 1) * 32;
+                let mask = if word + 1 < meta.words {
+                    u32::MAX
+                } else if live >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << live) - 1
+                };
+                let idx = base + (meta.offset + word) as usize;
+                sig_image[idx] &= mask;
+            }
+        }
+    }
+
+    // Compact previous-value bitmaps for clock/reset edge detection. Each
+    // lane has a known-LSB plane followed by an X/Z-history plane, allowing
+    // X->0/X->1 transitions to follow Verilog edge semantics.
+    let edge_plane_words = (edge_words / 2) as usize;
+    let mut edge_image = vec![0u32; lanes as usize * edge_words as usize];
+    if event_mode {
+        for lane in 0..lanes as usize {
+            let sig_base = lane * sig_stride as usize;
+            let edge_base = lane * edge_words as usize;
+            for sig in 0..n_sigs as usize {
+                let meta = &program.signals[sig];
+                let offset = meta.offset as usize;
+                let unknown = program.four_state
+                    && sig_xz_image
+                        .get(sig_base + offset)
+                        .copied()
+                        .unwrap_or(0)
+                        != 0;
+                let word = sig >> 5;
+                let bit = 1u32 << (sig & 31);
+                if unknown {
+                    edge_image[edge_base + edge_plane_words + word] |= bit;
+                } else if (sig_image[sig_base + offset] & 1) != 0 {
+                    edge_image[edge_base + word] |= bit;
+                }
+            }
+        }
+    }
+
+    let sig_buf = g
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("xezim-sigs"),
+            contents: bytemuck::cast_slice(if sig_image.is_empty() {
+                &[0u32]
+            } else {
+                &sig_image
+            }),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        });
+    let reg_buf = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("xezim-regs"),
+        size: (lanes as u64 * program.num_regs as u64).max(1) * 4,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let wreg_buf = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("xezim-wregs"),
+        size: (lanes as u64 * wreg_stride as u64).max(1) * 4,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let nba_buf = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("xezim-nba"),
+        size: (lanes as u64 * program.nba_cap as u64 * entry_words as u64).max(1) * 4,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let meta_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("xezim-sig-meta"),
+        contents: bytemuck::cast_slice(if meta_words.is_empty() {
+            &[0u32]
+        } else {
+            &meta_words
+        }),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    });
+    // A narrow program has no constant pool; the binding still needs a non-empty
+    // storage buffer, so allocate one zero word.
+    let const_words: &[u32] = &program.const_words;
+    let const_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("xezim-const"),
+        contents: bytemuck::cast_slice(if const_words.is_empty() {
+            &[0u32]
+        } else {
+            const_words
+        }),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    });
+    let jump_words: &[u32] = &program.jump_words;
+    let jump_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("xezim-jump"),
+        contents: bytemuck::cast_slice(if jump_words.is_empty() {
+            &[0u32]
+        } else {
+            jump_words
+        }),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    });
+    let elem_words: &[u32] = &program.elem_words;
+    let elem_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("xezim-elem"),
+        contents: bytemuck::cast_slice(if elem_words.is_empty() {
+            &[0u32]
+        } else {
+            elem_words
+        }),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    });
+    let mem_meta_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("xezim-mem-meta"),
+        contents: bytemuck::cast_slice(if mem_meta_words.is_empty() {
+            &[0u32]
+        } else {
+            &mem_meta_words
+        }),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    });
+    let mem_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("xezim-mem"),
+        contents: bytemuck::cast_slice(if mem_image.is_empty() {
+            &[0u32]
+        } else {
+            &mem_image
+        }),
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+    });
+    let command_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("xezim-commands"),
+        contents: bytemuck::cast_slice(if command_words.is_empty() {
+            &[0u32]
+        } else {
+            &command_words
+        }),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    });
+    let failure_image = vec![0u32; lanes as usize * failure_stride as usize];
+    let failure_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("xezim-check-failures"),
+        contents: bytemuck::cast_slice(&failure_image),
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+    });
+    let info_words = vec![0u32; lanes as usize * 3];
+    let info_buf = g
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("xezim-lane-info"),
+            contents: bytemuck::cast_slice(&info_words),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        });
+    let param_buf = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("xezim-params"),
+        size: std::mem::size_of::<Params>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    // Unknown-mask plane buffers. On the two-state path all four bindings share
+    // this one-word zero dummy; the kernel must not index a mask array then.
+    let dummy_mask_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("xezim-mask-dummy"),
+        contents: bytemuck::cast_slice(&[0u32]),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    });
+    let sig_xz_buf = if program.four_state {
+        if sig_xz_image.is_empty() {
+            g.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("xezim-sigs-xz"),
+                size: 4,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        } else {
+            g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("xezim-sigs-xz"),
+                contents: bytemuck::cast_slice(&sig_xz_image),
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+            })
+        }
+    } else {
+        dummy_mask_buf.clone()
+    };
+    let regs_xz_words = lanes as u64 * program.narrow_reg_xz_words() as u64;
+    let regs_xz_buf = if program.four_state {
+        g.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("xezim-regs-xz"),
+            size: regs_xz_words.max(1) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    } else {
+        dummy_mask_buf.clone()
+    };
+    let mem_xz_buf = if program.four_state {
+        if mem_xz_image.is_empty() {
+            g.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("xezim-mem-xz"),
+                size: 4,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        } else {
+            g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("xezim-mem-xz"),
+                contents: bytemuck::cast_slice(&mem_xz_image),
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+            })
+        }
+    } else {
+        dummy_mask_buf.clone()
+    };
+    let nba_xz_words = lanes as u64 * program.nba_stride() as u64;
+    let nba_xz_buf = if program.four_state {
+        g.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("xezim-nba-xz"),
+            size: nba_xz_words.max(1) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    } else {
+        dummy_mask_buf.clone()
+    };
+    // Wide-bank mirror mirrors one mask word per wide value word; it starts
+    // zero (register masks have no seed image) and lives device-side only.
+    let wregs_xz_words = lanes as u64 * program.wreg_xz_stride() as u64;
+    let wregs_xz_buf = if program.four_state {
+        g.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("xezim-wregs-xz"),
+            size: wregs_xz_words.max(1) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    } else {
+        dummy_mask_buf.clone()
+    };
+    let edge_buf = if event_mode {
+        g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("xezim-edge-state"),
+            contents: bytemuck::cast_slice(&edge_image),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        })
+    } else {
+        dummy_mask_buf.clone()
+    };
+
+    let bind_group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("xezim-gpu-bg"),
+        layout: &cached._bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: param_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: insn_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: block_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: sig_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: reg_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: nba_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: info_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wreg_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: meta_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: const_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: jump_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: elem_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 12,
+                resource: mem_meta_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 13,
+                resource: mem_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 14,
+                resource: command_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 15,
+                resource: failure_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 16,
+                resource: sig_xz_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 17,
+                resource: regs_xz_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 18,
+                resource: mem_xz_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 19,
+                resource: nba_xz_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 20,
+                resource: wregs_xz_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 21,
+                resource: edge_buf.as_entire_binding(),
+            },
+        ],
+    });
+    let upload_time = upload_start.elapsed();
+    let dispatch_start = Instant::now();
+
+    let chunk = chunk_cycles.max(1);
+    let mut done = 0u32;
+    while done < cycles {
+        let this = (cycles - done).min(chunk);
+        let params = Params {
+            n_lanes: lanes,
+            n_cycles: this,
+            n_blocks,
+            n_insns: (insns.len() / INSN_WORDS) as u32,
+            n_regs: program.num_regs,
+            n_sigs,
+            nba_cap: program.nba_cap,
+            max_settle: program.max_settle,
+            n_clocked,
+            base_cycle: done,
+            sig_stride,
+            reg_words: program.reg_words,
+            mem_stride,
+            n_commands: commands.len() as u32,
+            n_checks,
+            four_state: u32::from(program.four_state),
+            event_mode: u32::from(event_mode),
+        };
+        g.queue
+            .write_buffer(&param_buf, 0, bytemuck::bytes_of(&params));
+
+        let mut enc = g
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("xezim-gpu-enc"),
+            });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("xezim-gpu-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(lanes.div_ceil(workgroup), 1, 1);
+        }
+        g.queue.submit(Some(enc.finish()));
+        done += this;
+    }
+    let dispatch_time = dispatch_start.elapsed();
+    let readback_start = Instant::now();
+
+    // Read back the final signal image, packed RAM image, and per-lane outcomes.
+    // Unknown-mask segments are appended after the failure image and exist only
+    // on the four-state path; the two-state stage size, segment order and
+    // `BatchResult` two-state fields are unchanged.
+    let sig_bytes = sig_image.len() as u64 * 4;
+    let info_bytes = lanes as u64 * 3 * 4;
+    let mem_bytes = mem_image.len() as u64 * 4;
+    let failure_bytes = failure_image.len() as u64 * 4;
+    let sig_xz_bytes = if program.four_state {
+        sig_xz_image.len() as u64 * 4
+    } else {
+        0
+    };
+    let mem_xz_bytes = if program.four_state {
+        mem_xz_image.len() as u64 * 4
+    } else {
+        0
+    };
+    let stage = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("xezim-readback"),
+        size: sig_bytes + info_bytes + mem_bytes + failure_bytes + sig_xz_bytes + mem_xz_bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = g
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("xezim-gpu-readback"),
+        });
+    enc.copy_buffer_to_buffer(&sig_buf, 0, &stage, 0, sig_bytes);
+    enc.copy_buffer_to_buffer(&info_buf, 0, &stage, sig_bytes, info_bytes);
+    enc.copy_buffer_to_buffer(&mem_buf, 0, &stage, sig_bytes + info_bytes, mem_bytes);
+    enc.copy_buffer_to_buffer(
+        &failure_buf,
+        0,
+        &stage,
+        sig_bytes + info_bytes + mem_bytes,
+        failure_bytes,
+    );
+    if program.four_state {
+        enc.copy_buffer_to_buffer(
+            &sig_xz_buf,
+            0,
+            &stage,
+            sig_bytes + info_bytes + mem_bytes + failure_bytes,
+            sig_xz_bytes,
+        );
+        enc.copy_buffer_to_buffer(
+            &mem_xz_buf,
+            0,
+            &stage,
+            sig_bytes + info_bytes + mem_bytes + failure_bytes + sig_xz_bytes,
+            mem_xz_bytes,
+        );
+    }
+    g.queue.submit(Some(enc.finish()));
+
+    let slice = stage.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    g.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| GpuError::Device(format!("device poll: {e:?}")))?;
+    rx.recv()
+        .map_err(|e| GpuError::Device(format!("map_async channel: {e}")))?
+        .map_err(|e| GpuError::Device(format!("map_async: {e:?}")))?;
+
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|e| GpuError::Device(format!("get_mapped_range: {e:?}")))?;
+    let words: &[u32] = bytemuck::cast_slice(&mapped);
+    let signals = words[..sig_image.len()].to_vec();
+    let info_start = sig_image.len();
+    let info = &words[info_start..info_start + info_words.len()];
+    let mem_end = info_start + info_words.len();
+    let mem = words[mem_end..mem_end + mem_image.len()].to_vec();
+    let failure_start = mem_end + mem_image.len();
+    let failure_words = &words[failure_start..failure_start + failure_image.len()];
+    let signals_xz = if program.four_state {
+        let xz_sig_start = failure_start + failure_image.len();
+        Some(words[xz_sig_start..xz_sig_start + sig_xz_image.len()].to_vec())
+    } else {
+        None
+    };
+    let mem_xz = if program.four_state {
+        let xz_sig_start = failure_start + failure_image.len();
+        let xz_mem_start = xz_sig_start + sig_xz_image.len();
+        Some(words[xz_mem_start..xz_mem_start + mem_xz_image.len()].to_vec())
+    } else {
+        None
+    };
+    let mut outcomes = Vec::with_capacity(lanes as usize);
+    let mut check_failures: Vec<Vec<CheckFailure>> = Vec::with_capacity(lanes as usize);
+    for lane in 0..lanes as usize {
+        outcomes.push(LaneOutcome {
+            status: info[lane * 3],
+            fault_pc: info[lane * 3 + 1],
+            cycles: info[lane * 3 + 2],
+        });
+        let base = lane * failure_stride as usize;
+        let count = failure_words[base] as usize;
+        let mut lane_failures = Vec::with_capacity(count);
+        for index in 0..count {
+            let record = base + 1 + index * FAILURE_WORDS as usize;
+            lane_failures.push(CheckFailure {
+                cycle: failure_words[record],
+                signal: failure_words[record + 1],
+                word: failure_words[record + 2],
+                expected: failure_words[record + 3],
+                actual: failure_words[record + 4],
+                mask: failure_words[record + 5],
+            });
+        }
+        check_failures.push(lane_failures);
+    }
+    drop(mapped);
+    stage.unmap();
+    let readback_time = readback_start.elapsed();
+    let timing = BatchTiming {
+        init: g.init_time,
+        pipeline: pipeline_time,
+        pipeline_hit,
+        upload: upload_time,
+        dispatch: dispatch_time,
+        readback: readback_time,
+        total: batch_start.elapsed(),
+    };
+
+    Ok((
+        BatchResult {
+            lanes: outcomes,
+            signals,
+            sig_stride,
+            mem,
+            mem_stride,
+            check_failures,
+            signals_xz,
+            mem_xz,
+            timing,
+        },
+        g.info.clone(),
+    ))
+}
+
+fn private_fits(program: &Program) -> bool {
+    let nba_words = program.nba_cap * program.nba_entry_words();
+    program.signals.len() as u32 <= MAX_SIGS
+        && program.num_regs <= MAX_REGS
+        && program.nba_cap <= NBA_CAP
+        && program.sig_stride <= PRIVATE_SIG_WORDS
+        && program.wreg_stride() <= PRIVATE_WREG_WORDS
+        && nba_words <= PRIVATE_NBA_WORDS
+}
+
+fn is_clocked(b: &Block) -> bool {
+    matches!(b.kind, super::ir::BlockKind::Clocked)
+}
