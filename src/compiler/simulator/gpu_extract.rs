@@ -12,7 +12,8 @@
 use std::collections::BTreeMap;
 
 use crate::ast::decl::AlwaysKind;
-use crate::compiler::bytecode::lower_two_state_unfused;
+use crate::ast::expr::{ExprKind, Expression, NumberLiteral};
+use crate::compiler::bytecode::lower_two_state_unfused_allow_empty;
 
 use super::Simulator;
 use super::comb_network::{BitRef, CombItem, FusedGate, GateBin};
@@ -68,6 +69,45 @@ fn packed_segment(first: u32) -> Option<usize> {
     }
 }
 
+/// Whether a lowered block writes a packed-RAM cell (element descriptor with
+/// the packed flag). Read-only combinational packed access is allowed: clocked
+/// blocks commit their NBAs before the combinational settle phase, so the
+/// comb pass observes the same post-edge memory image the CPU does.
+fn insns_write_packed(insns: &[Insn]) -> bool {
+    insns.iter().any(|i| {
+        matches!(
+            Op::from_code(i.op),
+            Some(Op::ElemStore)
+                | Some(Op::ElemStoreNba)
+                | Some(Op::ElemStoreNbaFromSig)
+                | Some(Op::WElemStore)
+                | Some(Op::WElemStoreNba)
+        )
+    })
+}
+
+impl Simulator {
+    /// Append the originating instance and RTL location to an admission label.
+    /// Block indices are stable internally but are not enough to diagnose a
+    /// real design; the cold entry metadata already carries the scope/span.
+    fn gpu_block_label(
+        &self,
+        base: &str,
+        scope: Option<&str>,
+        span: crate::ast::Span,
+    ) -> String {
+        let scope = scope.map(str::trim).filter(|s| !s.is_empty());
+        let src_file = scope.and_then(|scope| self.scope_src_file(Some(scope)));
+        let location = self.span_file_line_in(span, src_file);
+        match (location, scope) {
+            (Some(location), Some(scope)) => format!("{base} [{scope} {location}]"),
+            (Some(location), None) => format!("{base} [{location}]"),
+            (None, Some(scope)) => format!("{base} [{scope}]"),
+            (None, None) => base.to_string(),
+        }
+    }
+}
+
 fn check_bit_ref(widths: &[u32], bit: &BitRef, role: &str) -> Result<(), String> {
     let width = widths
         .get(bit.sig_id as usize)
@@ -80,6 +120,111 @@ fn check_bit_ref(widths: &[u32], bit: &BitRef, role: &str) -> Result<(), String>
         ));
     }
     Ok(())
+}
+
+/// A block whose only non-diagnostic footprint is a file/host-output task:
+/// its fallback statements open/write trace files and every RTL signal it
+/// writes is an internal hierarchy signal (not a top-level port) used only by
+/// this same diagnostic block. The GPU batch path has no host file output, so
+/// omitting the block is equivalent to dropping the `$fwrite` diagnostic
+/// statements of a display-only block; the CPU simulator still runs it.
+fn insn_reads_signal_set(insn: &crate::compiler::bytecode::Insn, writes: &[u32]) -> bool {
+    use crate::compiler::bytecode::Insn;
+    let hit = |s: u32| writes.binary_search(&s).is_ok();
+    match insn {
+        Insn::LoadSignal(_, s) | Insn::LoadSignalSigned(_, s) | Insn::LoadSignalBit(_, s, _) => hit(*s),
+        Insn::LoadSignalRange(d) => hit(d.signal_id),
+        Insn::LoadSignalRangeDyn(d) => hit(d.signal_id),
+        Insn::BranchIfSignalFalse(s, _, _) => hit(*s),
+        Insn::LoadArrayElem(d) => {
+            if let crate::compiler::bytecode::ArrayOperand::Dense { first_id, hi, .. } = d.array.as_ref() {
+                let cnt = (*hi).max(0) as usize;
+                writes.iter().any(|&w| (w as usize) >= *first_id && (w as usize) < first_id.saturating_add(cnt + 1))
+            } else { false }
+        }
+        _ => false,
+    }
+}
+
+fn block_is_host_file_diagnostic(
+    sim: &Simulator,
+    cb: &crate::compiler::bytecode::CompiledBlock,
+) -> bool {
+    use crate::compiler::bytecode::Insn;
+    let mut has_host_file_task = false;
+    let mut writes: Vec<u32> = Vec::new();
+    for insn in &cb.instructions {
+        match insn {
+            Insn::StmtFallback(p) => {
+                let text = format!("{:?}", p.0);
+                if text.contains("$fopen")
+                    || text.contains("$fwrite")
+                    || text.contains("$fclose")
+                    || text.contains("$fflush")
+                {
+                    has_host_file_task = true;
+                }
+            }
+            Insn::EvalExprFallback(p) => {
+                let text = format!("{:?}", p.fallback.0);
+                if text.contains("$fopen")
+                    || text.contains("$fwrite")
+                    || text.contains("$fclose")
+                    || text.contains("$fflush")
+                {
+                    has_host_file_task = true;
+                }
+            }
+            Insn::NbaAssign(sig, ..) | Insn::BlockingAssign(sig, ..) => {
+                writes.push(*sig);
+            }
+            Insn::NbaAssignRange(d) => writes.push(d.signal_id),
+            Insn::BlockingAssignRange(d) => writes.push(d.signal_id),
+            Insn::StoreDynElem(..) => return false,
+            _ => {}
+        }
+    }
+    if !has_host_file_task || writes.is_empty() {
+        return false;
+    }
+    writes.sort_unstable();
+    writes.dedup();
+    // If any other block reads a signal this block writes, the block is not a
+    // pure diagnostic sink (e.g. simulator_ctrl's rvalid_o feeds the bus);
+    // its RTL updates must be lowered instead of omitting the block.
+    let me = cb as *const _ as *const ();
+    for slot in sim.compiled_edge_blocks.iter().flatten() {
+        if slot as *const _ as *const () != me
+            && slot
+                .instructions
+                .iter()
+                .any(|i| insn_reads_signal_set(i, &writes))
+        {
+            return false;
+        }
+    }
+    for entry in &sim.comb_entries {
+        let other = match &entry.item {
+            CombItem::CompiledContAssign { compiled } => Some(compiled),
+            CombItem::CompiledAlwaysBlock { compiled, .. } => Some(compiled),
+            _ => None,
+        };
+        if let Some(other) = other
+            && other as *const _ as *const () != me
+            && other
+                .instructions
+                .iter()
+                .any(|i| insn_reads_signal_set(i, &writes))
+        {
+            return false;
+        }
+    }
+    // Internal hierarchy names are `top.instance...signal` (>=2 dots); a
+    // top-level port would be `top.port` and must never be silently dropped.
+    writes.iter().all(|&w| {
+        let nm = sim.name_for_id(w as usize);
+        nm.matches('.').count() >= 2
+    })
 }
 
 fn bit_extract_insn(bit: &BitRef, dst_reg: u32) -> Insn {
@@ -192,6 +337,262 @@ fn fused_gate_pending(
         jump_words: Vec::new(),
         elem_words: Vec::new(),
         reads,
+        writes: Vec::new(),
+        tsx: false,
+        four_state: false,
+    })
+}
+
+/// Lower `assign dst = src` fanout: one source copied to several exact-width
+/// destinations (port wiring, clock enables). One load feeds every store.
+fn fanout_pending(
+    src_id: u32,
+    dst_ids: &[usize],
+    widths: &[u32],
+    label: String,
+) -> Result<Pending, String> {
+    let width = *widths
+        .get(src_id as usize)
+        .ok_or_else(|| format!("fanout source {src_id} is outside the signal table"))?;
+    if width == 0 || width > crate::compiler::gpu::ir::MAX_WIDTH {
+        return Err(format!("fanout width {width} is outside the device domain"));
+    }
+    let mut insns = Vec::with_capacity(1 + dst_ids.len());
+    let reg_words;
+    if width <= 32 {
+        let mask = if width == 32 { u32::MAX } else { (1u32 << width) - 1 };
+        insns.push(Insn::new(Op::LoadSig, [0, src_id, 0, 0, 0]));
+        for &dst in dst_ids {
+            if widths.get(dst).copied() != Some(width) {
+                return Err(format!("fanout destination {dst} width differs from source"));
+            }
+            insns.push(Insn::new(Op::Store, [dst as u32, 0, mask, 0, 0]));
+        }
+        reg_words = 0;
+    } else {
+        insns.push(Insn::new(Op::WLoadSig, [0, src_id, 0, 0, 0]));
+        for &dst in dst_ids {
+            if widths.get(dst).copied() != Some(width) {
+                return Err(format!("fanout destination {dst} width differs from source"));
+            }
+            insns.push(Insn::new(Op::WStore, [dst as u32, 0, 0, 0, 0]));
+        }
+        reg_words = words_for(width);
+    }
+    let reads = vec![src_id];
+    Ok(Pending {
+        label,
+        kind: BlockKind::Comb,
+        clock_sig: u32::MAX,
+        edge: 0,
+        event: 0,
+        insns,
+        num_regs: 1,
+        nba_writes: 0,
+        reg_words,
+        const_words: Vec::new(),
+        jump_words: Vec::new(),
+        elem_words: Vec::new(),
+        reads,
+        writes: Vec::new(),
+        tsx: false,
+        four_state: false,
+    })
+}
+
+/// Lower the batched one-bit AND/NAND fanout (`dst = common & other`, optional
+/// inversion) as one gate per branch, sharing the common operand's bit load.
+fn fused_and_fanout_pending(
+    common: &BitRef,
+    branches: &[crate::compiler::simulator::comb_network::FusedAndBranch],
+    invert: bool,
+    widths: &[u32],
+    label: String,
+) -> Result<Pending, String> {
+    check_bit_ref(widths, common, "fanout gate common input")?;
+    let mut insns = Vec::with_capacity(2 + branches.len() * 4);
+    let mut reads = vec![common.sig_id];
+    insns.push(bit_extract_insn(common, 0));
+    for br in branches {
+        check_bit_ref(widths, &br.dst, "fanout gate output")?;
+        check_bit_ref(widths, &br.other, "fanout gate input")?;
+        reads.push(br.other.sig_id);
+        insns.push(bit_extract_insn(&br.other, 1));
+        insns.push(Insn::new(Op::And, [2, 0, 1, 0, 0]));
+        if invert {
+            insns.push(Insn::new(Op::Not, [2, 2, 1, 0, 0]));
+        }
+        insns.push(bit_store_insn(&br.dst, 2));
+    }
+    reads.sort_unstable();
+    reads.dedup();
+    Ok(Pending {
+        label,
+        kind: BlockKind::Comb,
+        clock_sig: u32::MAX,
+        edge: 0,
+        event: 0,
+        insns,
+        num_regs: 3,
+        nba_writes: 0,
+        reg_words: 0,
+        const_words: Vec::new(),
+        jump_words: Vec::new(),
+        elem_words: Vec::new(),
+        reads,
+        writes: Vec::new(),
+        tsx: false,
+        four_state: false,
+    })
+}
+
+/// Lower whole-array/row `BulkArrayCopy` runs into per-element signal copies.
+fn bulk_array_copy_pending(
+    runs: &[crate::compiler::simulator::comb_network::BulkCopyRun],
+    widths: &[u32],
+    label: String,
+) -> Result<Option<Pending>, String> {
+    let mut pairs: Vec<(u32, u32, u32)> = Vec::new();
+    for run in runs {
+        for k in 0..run.len {
+            let src = run.src_first as isize + k as isize * run.src_step;
+            let dst = run.dst_first as isize + k as isize * run.dst_step;
+            if src < 0 || dst < 0 {
+                return Err("bulk array copy run addresses a negative element".into());
+            }
+            let (src, dst) = (src as usize, dst as usize);
+            let sw = *widths
+                .get(src)
+                .ok_or_else(|| format!("bulk copy source {src} is outside the signal table"))?;
+            let dw = *widths
+                .get(dst)
+                .ok_or_else(|| format!("bulk copy destination {dst} is outside the signal table"))?;
+            if sw != dw || sw == 0 || sw > crate::compiler::gpu::ir::MAX_WIDTH {
+                return Err(format!(
+                    "bulk copy element widths do not match or leave the device domain ({sw} -> {dw})"
+                ));
+            }
+            pairs.push((dst as u32, src as u32, sw));
+        }
+    }
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    let width = pairs[0].2;
+    if pairs.iter().any(|p| p.2 != width) {
+        return Err("bulk array copy run mixes element widths".into());
+    }
+    let mut insns = Vec::new();
+    let mut reads = Vec::new();
+    let reg_words;
+    if width <= 32 {
+        let mask = if width == 32 { u32::MAX } else { (1u32 << width) - 1 };
+        for &(dst, src, _) in &pairs {
+            reads.push(src);
+            insns.push(Insn::new(Op::LoadSig, [0, src, 0, 0, 0]));
+            insns.push(Insn::new(Op::Store, [dst, 0, mask, 0, 0]));
+        }
+        reg_words = 0;
+    } else {
+        for &(dst, src, _) in &pairs {
+            reads.push(src);
+            insns.push(Insn::new(Op::WLoadSig, [0, src, 0, 0, 0]));
+            insns.push(Insn::new(Op::WStore, [dst, 0, 0, 0, 0]));
+        }
+        reg_words = words_for(width);
+    }
+    reads.sort_unstable();
+    reads.dedup();
+    Ok(Some(Pending {
+        label,
+        kind: BlockKind::Comb,
+        clock_sig: u32::MAX,
+        edge: 0,
+        event: 0,
+        insns,
+        num_regs: 1,
+        nba_writes: 0,
+        reg_words,
+        const_words: Vec::new(),
+        jump_words: Vec::new(),
+        elem_words: Vec::new(),
+        reads,
+        writes: Vec::new(),
+        tsx: false,
+        four_state: false,
+    }))
+}
+
+/// Whether `e` is an all-zero assignment pattern (a synthesized default for
+/// an unconnected port array is lowered to `logic [..] '({default: 0})`).
+fn pattern_is_all_zero(e: &Expression) -> bool {
+    match &e.kind {
+        ExprKind::Number(n) => matches!(
+            &**n,
+            NumberLiteral::Integer { value, .. }
+                if value.trim().parse::<u64>().ok() == Some(0)
+                    || value.trim().trim_start_matches(['\'', '0', 'd', 'D', 'b', 'B', 'h', 'H']).trim_matches('_') == "0"
+        ),
+        ExprKind::Paren(inner) => pattern_is_all_zero(inner),
+        ExprKind::AssignmentPattern(items) => {
+            !items.is_empty()
+                && items.iter().all(|it| match it {
+                    crate::ast::expr::AssignmentPatternItem::Ordered(x)
+                    | crate::ast::expr::AssignmentPatternItem::Named(_, x)
+                    | crate::ast::expr::AssignmentPatternItem::Typed(_, x)
+                    | crate::ast::expr::AssignmentPatternItem::Default(x)
+                    | crate::ast::expr::AssignmentPatternItem::Keyed(_, x) => {
+                        pattern_is_all_zero(x)
+                    }
+                })
+        }
+        _ => false,
+    }
+}
+
+fn is_typed_zero_pattern(e: &Expression) -> bool {
+    matches!(&e.kind, ExprKind::TypedPattern { pattern, .. } if pattern_is_all_zero(pattern))
+}
+
+/// Lower a constant zero write to one signal (the four synthesized ignored
+/// cache-port array defaults in Ibex).
+fn const_zero_write_pending(dst: u32, width: u32, label: String) -> Result<Pending, String> {
+    if width == 0 || width > crate::compiler::gpu::ir::MAX_WIDTH {
+        return Err(format!("constant write width {width} is outside the device domain"));
+    }
+    let mut insns = Vec::new();
+    let mut const_words = Vec::new();
+    let reg_words;
+    if width <= 32 {
+        let mask = if width == 32 { u32::MAX } else { (1u32 << width) - 1 };
+        insns.push(Insn::new(Op::Const, [0, 0, 0, 0, 0]));
+        insns.push(Insn::new(Op::Store, [dst, 0, mask, 0, 0]));
+        reg_words = 0;
+    } else {
+        let u64_words = width.div_ceil(64);
+        for _ in 0..u64_words {
+            const_words.push(0u32);
+            const_words.push(0u32);
+        }
+        insns.push(Insn::new(Op::WConst, [0, 0, u64_words * 2, 0, 0]));
+        insns.push(Insn::new(Op::WStore, [dst, 0, 0, 0, 0]));
+        reg_words = words_for(width);
+    }
+    Ok(Pending {
+        label,
+        kind: BlockKind::Comb,
+        clock_sig: u32::MAX,
+        edge: 0,
+        event: 0,
+        insns,
+        num_regs: 1,
+        nba_writes: 0,
+        reg_words,
+        const_words,
+        jump_words: Vec::new(),
+        elem_words: Vec::new(),
+        reads: Vec::new(),
+        writes: Vec::new(),
         tsx: false,
         four_state: false,
     })
@@ -217,6 +618,9 @@ struct Pending {
     elem_words: Vec<u32>,
     /// Signals this block reads; all of them must be X-free on the device.
     reads: Vec<u32>,
+    /// Signals this block writes (used to decide whether an oversized signal
+    /// participates in the admitted device image).
+    writes: Vec<u32>,
     /// The block's TsInsn stream satisfies the narrow X-plane-capable subset
     /// (see `tsx_insn_ok`): a block carrying this flag can be admitted as
     /// four-state when the strict two-state fixpoint would otherwise drop it.
@@ -244,15 +648,13 @@ impl Simulator {
         let mut rejected: Vec<(String, String)> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
 
-        let widths: Vec<u32> = self.signal_widths.clone();
+        let mut widths: Vec<u32> = self.signal_widths.clone();
+        let mut oversized: Vec<(usize, u32)> = Vec::new();
         for (sig, w) in widths.iter().enumerate() {
             if *w > MAX_WIDTH {
-                // A signal wider than the backend's limit poisons its block.
-                let name = self.name_for_id(sig);
-                rejected.push((
-                    format!("signal {name}"),
-                    format!("width {w} exceeds the {MAX_WIDTH}-bit device domain"),
-                ));
+                // Defer: a signal wider than the device domain only blocks the
+                // design when an admitted block actually touches it.
+                oversized.push((sig, *w));
             }
         }
 
@@ -269,17 +671,34 @@ impl Simulator {
                 ));
                 continue;
             };
+            let block_label = self.gpu_block_label(
+                &format!("{:?} block #{i}", eb.kind),
+                Some(&eb.scope),
+                eb.stmt.span,
+            );
+            let ff_label = self.gpu_block_label(
+                &format!("always_ff #{i}"),
+                Some(&eb.scope),
+                eb.stmt.span,
+            );
             let Some(cb) = slot else {
                 rejected.push((
-                    format!("edge block #{i}"),
+                    block_label.clone(),
                     "GPU backend requires a compiled two-state edge block; AST fallback is unsupported".into(),
                 ));
                 continue;
             };
+            if block_is_host_file_diagnostic(self, cb) {
+                notes.push(format!(
+                    "host file/trace diagnostic block {} omitted from the device program",
+                    block_label
+                ));
+                continue;
+            }
             let is_ff = matches!(eb.kind, AlwaysKind::AlwaysFf);
             if eb.resolved_sensitivities.iter().any(|s| s.iff.is_some()) {
                 rejected.push((
-                    format!("{:?} block #{i}", eb.kind),
+                    block_label.clone(),
                     "`iff` guard in the sensitivity list is not supported".into(),
                 ));
                 continue;
@@ -300,7 +719,7 @@ impl Simulator {
                 || (edge_terms.len() == 2 && !level_terms.is_empty())
             {
                 rejected.push((
-                    format!("{:?} block #{i}", eb.kind),
+                    block_label.clone(),
                     "GPU event scheduler supports one clock edge plus at most one scalar \
                      asynchronous reset edge/level term; complex reset expressions, multiple \
                      clock edges and mixed reset networks are not yet admitted"
@@ -339,7 +758,7 @@ impl Simulator {
                 let reset_sig = reset.signal_id as u32;
                 if reset_sig == clock_sig {
                     rejected.push((
-                        format!("{:?} block #{i}", eb.kind),
+                        block_label.clone(),
                         "clock and asynchronous reset cannot be the same signal".into(),
                     ));
                     continue;
@@ -347,7 +766,7 @@ impl Simulator {
                 match encode_reset(reset_sig, reset.edge) {
                     Ok(event) => reset_candidate = Some((reset_sig, event)),
                     Err(why) => {
-                        rejected.push((format!("{:?} block #{i}", eb.kind), why));
+                        rejected.push((block_label.clone(), why));
                         continue;
                     }
                 }
@@ -356,7 +775,7 @@ impl Simulator {
                 // `always_comb`/`always_latch` with an edge term is not a shape
                 // the cycle schedule can honour.
                 rejected.push((
-                    format!("{:?} block #{i}", eb.kind),
+                    block_label.clone(),
                     "edge-sensitive `always_comb`/`always_latch` is not schedulable".into(),
                 ));
                 continue;
@@ -364,7 +783,7 @@ impl Simulator {
             match self.lower_one(
                 cb,
                 &widths,
-                &format!("always_ff #{i}"),
+                &ff_label,
                 BlockKind::Clocked,
                 clock_sig,
                 edge,
@@ -387,7 +806,7 @@ impl Simulator {
                                 (true, false) => true,
                                 _ => {
                                     rejected.push((
-                                        format!("{:?} block #{i}", eb.kind),
+                                        block_label.clone(),
                                         "could not distinguish clock from asynchronous reset \
                                          because both or neither edge signal is read in the body"
                                             .into(),
@@ -402,10 +821,7 @@ impl Simulator {
                                     match encode_reset(first_sig, edge_terms[0].edge) {
                                         Ok(event) => event,
                                         Err(why) => {
-                                            rejected.push((
-                                                format!("{:?} block #{i}", eb.kind),
-                                                why,
-                                            ));
+                                            rejected.push((block_label.clone(), why));
                                             continue;
                                         }
                                     };
@@ -449,12 +865,20 @@ impl Simulator {
 
         // ---- combinational blocks -----------------------------------------
         for (i, entry) in self.comb_entries.iter().enumerate() {
+            let block_label = |base: &str| {
+                self.gpu_block_label(
+                    base,
+                    entry.cold.scope_hint.as_deref(),
+                    entry.cold.span,
+                )
+            };
             match &entry.item {
                 CombItem::CompiledContAssign { compiled } => {
+                    let label = block_label(&format!("assign #{i}"));
                     if let Some(p) = self.lower_one(
                         compiled,
                         &widths,
-                        &format!("assign #{i}"),
+                        &label,
                         BlockKind::Comb,
                         u32::MAX,
                         0,
@@ -464,10 +888,11 @@ impl Simulator {
                     }
                 }
                 CombItem::CompiledAlwaysBlock { compiled, .. } => {
+                    let label = block_label(&format!("always #{i}"));
                     if let Some(p) = self.lower_one(
                         compiled,
                         &widths,
-                        &format!("always #{i}"),
+                        &label,
                         BlockKind::Comb,
                         u32::MAX,
                         0,
@@ -508,7 +933,7 @@ impl Simulator {
                         )
                     };
                     pending.push(Pending {
-                        label: format!("assign #{i}"),
+                        label: block_label(&format!("assign #{i}")),
                         kind: BlockKind::Comb,
                         clock_sig: u32::MAX,
                         edge: 0,
@@ -521,37 +946,104 @@ impl Simulator {
                         jump_words: Vec::new(),
                         elem_words: Vec::new(),
                         reads: vec![*src_id as u32],
+                        writes: vec![*dst_id as u32],
                         tsx: false,
                         four_state: false,
                     });
                 }
                 CombItem::FastDirectCopy { dst_id, src_id } => {
+                    // The destination width decides the plane: a 33..64-bit
+                    // copy must use the two-word wide bank, or the upper word
+                    // of the destination silently keeps its old value.
+                    let width = widths
+                        .get(*dst_id as usize)
+                        .copied()
+                        .or_else(|| widths.get(*src_id as usize).copied())
+                        .unwrap_or(32);
+                    let wide = width > 32;
+                    let mask = if width >= 32 { u32::MAX } else { (1u32 << width) - 1 };
+                    let (insns, reg_words) = if wide {
+                        (
+                            vec![
+                                Insn::new(Op::WLoadSig, [0, *src_id as u32, 0, 0, 0]),
+                                Insn::new(Op::WStore, [*dst_id as u32, 0, 0, 0, 0]),
+                                Insn::new(Op::Halt, [0; 5]),
+                            ],
+                            words_for(width),
+                        )
+                    } else {
+                        (
+                            vec![
+                                Insn::new(Op::LoadSig, [0, *src_id as u32, 0, 0, 0]),
+                                Insn::new(Op::Store, [*dst_id as u32, 0, mask, 0, 0]),
+                                Insn::new(Op::Halt, [0; 5]),
+                            ],
+                            0,
+                        )
+                    };
                     pending.push(Pending {
-                        label: format!("assign #{i}"),
+                        label: block_label(&format!("assign #{i}")),
                         kind: BlockKind::Comb,
                         clock_sig: u32::MAX,
                         edge: 0,
                         event: 0,
-                        insns: vec![
-                            Insn::new(Op::LoadSig, [0, *src_id as u32, 0, 0, 0]),
-                            Insn::new(Op::Store, [*dst_id as u32, 0, u32::MAX, 0, 0]),
-                            Insn::new(Op::Halt, [0; 5]),
-                        ],
+                        insns,
                         num_regs: 1,
                         nba_writes: 0,
-                        reg_words: 0,
+                        reg_words,
                         const_words: Vec::new(),
                         jump_words: Vec::new(),
                         elem_words: Vec::new(),
                         reads: vec![*src_id as u32],
+                        writes: vec![*dst_id as u32],
                         tsx: false,
                         four_state: false,
                     });
                 }
+                CombItem::ContAssign { rhs, delay: 0, .. } if is_typed_zero_pattern(rhs) => {
+                    let label = block_label(&format!("comb #{i}"));
+                    if let [dst] = entry.cold.write_signal_ids.as_slice() {
+                        let width = widths.get(*dst as usize).copied().unwrap_or(0);
+                        match const_zero_write_pending(*dst, width, label.clone()) {
+                            Ok(p) => pending.push(p),
+                            Err(why) => rejected.push((label, why)),
+                        }
+                    } else {
+                        rejected.push((label, "constant assign has no single destination".into()));
+                    }
+                }
+                CombItem::FastDirectFanout { src_id, dst_ids } => {
+                    let label = block_label(&format!("comb #{i}"));
+                    match fanout_pending(*src_id as u32, dst_ids, &widths, label.clone()) {
+                        Ok(p) => pending.push(p),
+                        Err(why) => rejected.push((label, why)),
+                    }
+                }
+                CombItem::FusedAndFanout {
+                    common,
+                    branches,
+                    invert,
+                } => {
+                    let label = block_label(&format!("comb #{i}"));
+                    match fused_and_fanout_pending(common, branches, *invert, &widths, label.clone())
+                    {
+                        Ok(p) => pending.push(p),
+                        Err(why) => rejected.push((label, why)),
+                    }
+                }
+                CombItem::BulkArrayCopy { runs } => {
+                    let label = block_label(&format!("comb #{i}"));
+                    match bulk_array_copy_pending(runs, &widths, label.clone()) {
+                        Ok(Some(p)) => pending.push(p),
+                        Ok(None) => {}
+                        Err(why) => rejected.push((label, why)),
+                    }
+                }
                 CombItem::FusedGate { op } => {
+                    let label = block_label(&format!("comb #{i}"));
                     match fused_gate_pending(op, &format!("fused gate #{i}"), &widths) {
                         Ok(p) => pending.push(p),
-                        Err(why) => rejected.push((format!("comb #{i}"), why)),
+                        Err(why) => rejected.push((label, why)),
                     }
                 }
                 CombItem::Noop => {}
@@ -570,7 +1062,8 @@ impl Simulator {
                         CombItem::AlwaysBlock { .. } => "interpreted always block",
                         _ => "unsupported comb entry",
                     };
-                    rejected.push((format!("comb #{i}"), format!("{tag} is CPU-only")));
+                    let label = block_label(&format!("comb #{i}"));
+                    rejected.push((label, format!("{tag} is CPU-only")));
                 }
             }
         }
@@ -692,6 +1185,34 @@ impl Simulator {
             }
         }
 
+        // A package constant array that no admitted block reads or writes
+        // (e.g. SHA-2 round constants in an unused vendor package) must not
+        // poison the whole design: its width never enters a lane image. Keep
+        // it in the name table with a 1-bit placeholder image and record why.
+        {
+            let mut touched: Vec<u32> = Vec::new();
+            for p in &pending {
+                touched.extend_from_slice(&p.reads);
+                touched.extend_from_slice(&p.writes);
+            }
+            touched.sort_unstable();
+            touched.dedup();
+            for (sig, w) in oversized {
+                let name = self.name_for_id(sig).to_string();
+                if touched.binary_search(&(sig as u32)).is_ok() {
+                    rejected.push((
+                        format!("signal {name}"),
+                        format!("width {w} exceeds the {MAX_WIDTH}-bit device domain"),
+                    ));
+                } else {
+                    widths[sig] = 1;
+                    notes.push(format!(
+                        "unreferenced over-width signal {name} ({w} bits) is excluded from the device value image"
+                    ));
+                }
+            }
+        }
+
         // ---- packed-arena RAM metadata -------------------------------------
         // Phase 1 mirrors one narrow, clocked RAM segment per descriptor.
         // Combinational reads stay rejected. X/Z cells in the initial arena
@@ -714,10 +1235,10 @@ impl Simulator {
                     continue;
                 };
                 let desc_count = rec[2].wrapping_sub(rec[1]).wrapping_add(1);
-                if p.kind == BlockKind::Comb {
+                if p.kind == BlockKind::Comb && insns_write_packed(&p.insns) {
                     rejected.push((
                         p.label.clone(),
-                        "combinational read or write of packed RAM is not supported".into(),
+                        "combinational write of packed RAM is not supported".into(),
                     ));
                     continue;
                 }
@@ -939,14 +1460,34 @@ impl Simulator {
         edge: u32,
         rejected: &mut Vec<(String, String)>,
     ) -> Option<Pending> {
-        if cb.has_fallback {
+        // `unique`/`unique0`/`priority` checks are simulation diagnostics.
+        // Their `QualCheck` stream opcodes do not mutate RTL state; the GPU
+        // fast path omits them while retaining the conservative refusal for
+        // every executable fallback or runtime qualifier violation.
+        let has_device_fallback = cb.instructions.iter().any(|insn| match insn {
+            crate::compiler::bytecode::Insn::StmtFallback(p) => !(p.2.is_empty()
+                && (crate::compiler::bytecode::BytecodeCompiler::stmt_is_pure_diagnostic(
+                    &p.0,
+                ) || crate::compiler::bytecode::BytecodeCompiler::stmt_is_host_io_task(
+                    &p.0,
+                ) || crate::compiler::bytecode::BytecodeCompiler::stmt_is_finish_task(
+                    &p.0,
+                ))),
+            crate::compiler::bytecode::Insn::StoreDynElem(..)
+            | crate::compiler::bytecode::Insn::AssertImm(..)
+            | crate::compiler::bytecode::Insn::QualViolation(..)
+            | crate::compiler::bytecode::Insn::TimeRead(..)
+            | crate::compiler::bytecode::Insn::NbaAssignDelayedReg(..) => true,
+            _ => false,
+        });
+        if has_device_fallback {
             rejected.push((
                 label.to_string(),
                 "contains an AST fallback statement".into(),
             ));
             return None;
         }
-        let Some(ts) = lower_two_state_unfused(
+        let Some(ts) = lower_two_state_unfused_allow_empty(
             cb,
             widths,
             &self.signal_signed,
@@ -959,6 +1500,11 @@ impl Simulator {
             ));
             return None;
         };
+        if ts.insns.is_empty() {
+            // The block had no RTL effect once device-dropped diagnostics were
+            // removed (for example a negedge block that only `$display`s).
+            return None;
+        }
         let mut reads: Vec<u32> = ts.reads_whole.to_vec();
         reads.extend(ts.reads_slice.iter().map(|(sig, _, _)| *sig));
         reads.sort_unstable();
@@ -970,10 +1516,11 @@ impl Simulator {
                         .elem_words
                         .chunks_exact(4)
                         .any(|r| packed_segment(r[0]).is_some())
+                    && insns_write_packed(&adm.insns)
                 {
                     rejected.push((
                         label.to_string(),
-                        "combinational read or write of packed RAM is not supported".into(),
+                        "combinational write of packed RAM is not supported".into(),
                     ));
                     return None;
                 }
@@ -1071,6 +1618,7 @@ impl Simulator {
                     jump_words: adm.jump_words,
                     elem_words: adm.elem_words,
                     reads,
+                    writes: ts.writes.to_vec(),
                     tsx: ts.tsx,
                     four_state: false,
                 })

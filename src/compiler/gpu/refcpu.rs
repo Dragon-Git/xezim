@@ -14,6 +14,8 @@ pub const ST_FAULT: u32 = 1;
 pub const ST_SETTLE: u32 = 2;
 pub const ST_NBA_OVERFLOW: u32 = 3;
 pub const ST_DIVERGED: u32 = 4;
+/// `$finish`/`$stop` executed: the lane stops at the current cycle.
+pub const ST_FINISH: u32 = 5;
 
 /// One lane's outcome, matching the kernel's `lane_info` record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,16 +44,14 @@ fn mask_of(w: u32) -> u32 {
 
 /// Live mask of `word` within a `w`-bit value (little-endian `u32` words).
 fn top_word_mask(w: u32, word: u32) -> u32 {
-    let words = words_for(w);
-    if word + 1 < words {
+    // Words past the value's width mask to zero: reg_words is the lane-wide
+    // maximum register width, and a narrower value's stale upper words must
+    // not satisfy an all-ones reduction or survive a top mask.
+    let bits = w.saturating_sub(word * 32);
+    if bits >= 32 {
         u32::MAX
     } else {
-        let live = w - (words - 1) * 32;
-        if live >= 32 {
-            u32::MAX
-        } else {
-            (1u32 << live) - 1
-        }
+        mask_of(bits)
     }
 }
 
@@ -216,6 +216,7 @@ struct Lane<'a> {
     changed: bool,
     overflow: bool,
     fault_pc: u32,
+    settle_watch: Vec<u32>,
 }
 
 impl<'a> Lane<'a> {
@@ -539,6 +540,9 @@ impl<'a> Lane<'a> {
     }
 
     fn run_block(&mut self, bi: u32) -> u32 {
+        if std::env::var_os("XEZIM_REF_DIAG").is_some() {
+            eprintln!("[ref-diag] run_block bi={bi}");
+        }
         let b = &self.p.blocks[bi as usize];
         let four = self.p.four_state;
         let mut pc = 0u32;
@@ -550,13 +554,25 @@ impl<'a> Lane<'a> {
             steps += 1;
             if steps > 1_048_576 {
                 self.fault_pc = pc;
+                if std::env::var_os("XEZIM_REF_DIAG").is_some() {
+                    let insn = &self.p.insns[(b.start + pc) as usize];
+                    eprintln!(
+                        "[ref-diag] fault bi={bi} pc={pc} op={:?} f={:?}",
+                        Op::from_code(insn.op),
+                        insn.f
+                    );
+                }
                 return ST_DIVERGED;
             }
             let insn = self.p.insns[(b.start + pc) as usize];
             let f = insn.f;
+            if std::env::var_os("XEZIM_REF_TRACE").is_some() {
+                eprintln!("[ref-trace] bi={bi} pc={pc} op={:?} f={f:?}", Op::from_code(insn.op));
+            }
             let mut next = pc + 1;
             match Op::from_code(insn.op) {
                 Some(Op::Halt) => return ST_OK,
+                Some(Op::Finish) => return ST_FINISH,
                 Some(Op::Const) => {
                     self.regs[f[0] as usize] = f[1];
                     if four {
@@ -692,6 +708,14 @@ impl<'a> Lane<'a> {
                     let rhs = self.regs[f[2] as usize];
                     if rhs == 0 {
                         self.fault_pc = pc;
+                if std::env::var_os("XEZIM_REF_DIAG").is_some() {
+                    let insn = &self.p.insns[(b.start + pc) as usize];
+                    eprintln!(
+                        "[ref-diag] fault bi={bi} pc={pc} op={:?} f={:?}",
+                        Op::from_code(insn.op),
+                        insn.f
+                    );
+                }
                         return ST_FAULT;
                     }
                     let lhs = self.regs[f[1] as usize];
@@ -712,6 +736,14 @@ impl<'a> Lane<'a> {
                     let y = ((yr << sb) as i32) >> sb;
                     if y == 0 {
                         self.fault_pc = pc;
+                if std::env::var_os("XEZIM_REF_DIAG").is_some() {
+                    let insn = &self.p.insns[(b.start + pc) as usize];
+                    eprintln!(
+                        "[ref-diag] fault bi={bi} pc={pc} op={:?} f={:?}",
+                        Op::from_code(insn.op),
+                        insn.f
+                    );
+                }
                         return ST_FAULT;
                     }
                     // Divide magnitudes in u32: the CPU oracle works in i64, so
@@ -766,6 +798,10 @@ impl<'a> Lane<'a> {
                         if sign { m } else { 0 }
                     } else if !sign {
                         (v >> amt) & m
+                    } else if amt == 0 {
+                        // mask_of(0) << w would shift by the full width even
+                        // though the filler is zero; debug builds panic on it.
+                        v & m
                     } else {
                         let vac = w - amt;
                         ((v >> amt) | (mask_of(amt) << vac)) & m
@@ -948,6 +984,9 @@ impl<'a> Lane<'a> {
                     self.push_nba_narrow(f[0], v, f[3], x);
                 }
                 Some(Op::ConstStoreNba) => {
+                    if std::env::var_os("XEZIM_REF_DIAG").is_some() {
+                        eprintln!("[ref-diag] ConstStoreNba pc={pc} f={f:?}");
+                    }
                     let mask = mask_of(f[2]);
                     self.push_nba_narrow(f[0], f[1], mask, 0);
                 }
@@ -1204,7 +1243,10 @@ impl<'a> Lane<'a> {
                     let sw = self.p.signals[sig as usize].words;
                     let off = self.p.signals[sig as usize].offset;
                     for word in 0..self.p.reg_words {
-                        let live = w - word * 32;
+                        // reg_words is the lane-wide maximum register width;
+                        // this target can be much narrower, so words past its
+                        // end must read as zero instead of wrapping.
+                        let live = w.saturating_sub(word * 32);
                         let v = if live == 0 {
                             0
                         } else {
@@ -1274,6 +1316,75 @@ impl<'a> Lane<'a> {
                         if any {
                             self.set_rxz(f[0], 0);
                         } else if unknown {
+                            self.regs[f[0] as usize] = 0;
+                            self.set_rxz(f[0], 1);
+                        } else {
+                            self.set_rxz(f[0], 0);
+                        }
+                    }
+                }
+                Some(Op::WMul64) => {
+                    let w = f[3];
+                    let mk = |hi: u32, lo: u32| ((hi as u64) << 32) | lo as u64;
+                    let a = mk(self.wreg_get(f[1], 1), self.wreg_get(f[1], 0));
+                    let b = mk(self.wreg_get(f[2], 1), self.wreg_get(f[2], 0));
+                    let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+                    let p = a.wrapping_mul(b) & mask;
+                    self.wreg_set(f[0], 0, p as u32);
+                    self.wreg_set(f[0], 1, (p >> 32) as u32);
+                }
+                Some(Op::SExt) => {
+                    let from = f[1];
+                    let to = f[2];
+                    let mut w0 = self.wreg_get(f[0], 0);
+                    let mut w1 = self.wreg_get(f[0], 1);
+                    if from > 32 {
+                        let sign = (w1 >> (from - 33)) & 1;
+                        let valid = (from - 32).min(32);
+                        let low_mask = if valid >= 32 { u32::MAX } else { (1u32 << valid) - 1 };
+                        let tb = (to.saturating_sub(32)).min(32);
+                        let tmask = if tb >= 32 { u32::MAX } else { (1u32 << tb) - 1 };
+                        w1 = if sign != 0 {
+                            (w1 | !low_mask) & tmask
+                        } else {
+                            w1 & tmask
+                        };
+                    } else {
+                        // Source narrower than 33 bits lives in the narrow
+                        // register file (R), not the wide bank.
+                        let raw = self.regs[f[0] as usize];
+                        let sign = (raw >> (from - 1)) & 1;
+                        let low_mask = if from >= 32 { u32::MAX } else { (1u32 << from) - 1 };
+                        let tb0 = to.min(32);
+                        let tmask0 = if tb0 >= 32 { u32::MAX } else { (1u32 << tb0) - 1 };
+                        w0 = if sign != 0 {
+                            (raw | !low_mask) & tmask0
+                        } else {
+                            raw & tmask0
+                        };
+                        if to > 32 {
+                            let tb = (to - 32).min(32);
+                            let tmask = if tb >= 32 { u32::MAX } else { (1u32 << tb) - 1 };
+                            w1 = if sign != 0 { tmask } else { 0 };
+                        } else {
+                            w1 = 0;
+                        }
+                    }
+                    self.wreg_set(f[0], 0, w0);
+                    self.wreg_set(f[0], 1, w1);
+                }
+                Some(Op::WRedXor) => {
+                    let mut parity = 0u32;
+                    let mut unknown = false;
+                    for word in 0..self.p.reg_words {
+                        let v = self.wreg_get(f[1], word);
+                        let x = self.wxz(f[1], word);
+                        unknown |= x != 0;
+                        parity ^= (v & !x).count_ones() & 1;
+                    }
+                    self.regs[f[0] as usize] = parity;
+                    if self.p.four_state {
+                        if unknown {
                             self.regs[f[0] as usize] = 0;
                             self.set_rxz(f[0], 1);
                         } else {
@@ -1376,6 +1487,72 @@ impl<'a> Lane<'a> {
                         self.wmask_top(f[0], w);
                     }
                 }
+                Some(Op::WShr) => {
+                    // Logical shift of a 33..=64-bit wide-bank value; mirrors
+                    // Op::WAShr's structure without the sign fill.
+                    let src = f[1];
+                    let w = f[3];
+                    let n = self.regs[f[2] as usize];
+                    let rw = self.p.reg_words;
+                    let amtx = self.p.four_state && self.rxz(f[2]) != 0;
+                    if n >= w {
+                        for word in 0..rw {
+                            self.wreg_set(f[0], word, 0);
+                        }
+                    } else {
+                        self.wcopy(f[0], src);
+                        self.wshr_wide(f[0], n);
+                    }
+                    if self.p.four_state {
+                        if amtx && n > 0 {
+                            for word in 0..rw {
+                                self.wreg_set(f[0], word, 0);
+                                self.set_wxz(f[0], word, top_word_mask(w, word));
+                            }
+                        } else if n < w {
+                            self.wshr_wide_x(f[0], n);
+                            self.wmask_top(f[0], w);
+                        } else {
+                            for word in 0..rw {
+                                self.set_wxz(f[0], word, 0);
+                            }
+                        }
+                    } else {
+                        self.wmask_top(f[0], w);
+                    }
+                }
+                Some(Op::WShl) => {
+                    let src = f[1];
+                    let w = f[3];
+                    let n = self.regs[f[2] as usize];
+                    let rw = self.p.reg_words;
+                    let amtx = self.p.four_state && self.rxz(f[2]) != 0;
+                    if n >= w {
+                        for word in 0..rw {
+                            self.wreg_set(f[0], word, 0);
+                        }
+                    } else {
+                        self.wcopy(f[0], src);
+                        self.wshl_wide(f[0], n);
+                    }
+                    if self.p.four_state {
+                        if amtx && n > 0 {
+                            for word in 0..rw {
+                                self.wreg_set(f[0], word, 0);
+                                self.set_wxz(f[0], word, top_word_mask(w, word));
+                            }
+                        } else if n < w {
+                            self.wshl_wide_x(f[0], n);
+                            self.wmask_top(f[0], w);
+                        } else {
+                            for word in 0..rw {
+                                self.set_wxz(f[0], word, 0);
+                            }
+                        }
+                    } else {
+                        self.wmask_top(f[0], w);
+                    }
+                }
                 Some(Op::WBitFromW) => {
                     let bit = f[2];
                     let v = (self.wreg_get(f[1], bit / 32) >> (bit % 32)) & 1;
@@ -1426,8 +1603,19 @@ impl<'a> Lane<'a> {
                     }
                 }
                 Some(Op::BrSigFalse) => {
-                    let base = self.sig_idx(f[0], 0);
-                    if (self.sigs[base] >> f[1]) & 1 == 0 {
+                    // f[1] == u32::MAX is a whole-value truthiness test; any
+                    // other value is a bit index that can reach word 1 of a
+                    // 33..64-bit signal — locate the word instead of shifting
+                    // a single word by the full bit index.
+                    let any = if f[1] == u32::MAX {
+                        let meta = &self.p.signals[f[0] as usize];
+                        let off = meta.offset as usize;
+                        (0..meta.words as usize).any(|w| self.sigs[off + w] != 0)
+                    } else {
+                        let base = self.sig_idx(f[0], f[1] / 32);
+                        (self.sigs[base] >> (f[1] % 32)) & 1 != 0
+                    };
+                    if !any {
                         next = f[2];
                     }
                 }
@@ -1454,6 +1642,14 @@ impl<'a> Lane<'a> {
                         let idx = self.regs[f[2] as usize];
                         if idx >= f[3] {
                             self.fault_pc = pc;
+                if std::env::var_os("XEZIM_REF_DIAG").is_some() {
+                    let insn = &self.p.insns[(b.start + pc) as usize];
+                    eprintln!(
+                        "[ref-diag] fault bi={bi} pc={pc} op={:?} f={:?}",
+                        Op::from_code(insn.op),
+                        insn.f
+                    );
+                }
                             return ST_FAULT;
                         }
                         self.regs[f[0] as usize] = (self.regs[f[1] as usize] >> idx) & 1;
@@ -1501,6 +1697,14 @@ impl<'a> Lane<'a> {
                     } else {
                         if lo.saturating_add(w) > sw {
                             self.fault_pc = pc;
+                if std::env::var_os("XEZIM_REF_DIAG").is_some() {
+                    let insn = &self.p.insns[(b.start + pc) as usize];
+                    eprintln!(
+                        "[ref-diag] fault bi={bi} pc={pc} op={:?} f={:?}",
+                        Op::from_code(insn.op),
+                        insn.f
+                    );
+                }
                             return ST_FAULT;
                         }
                         let base = self.p.signals[f[1] as usize].offset;
@@ -1537,6 +1741,14 @@ impl<'a> Lane<'a> {
                         let sw = f[4];
                         if lo.saturating_add(w) > sw {
                             self.fault_pc = pc;
+                if std::env::var_os("XEZIM_REF_DIAG").is_some() {
+                    let insn = &self.p.insns[(b.start + pc) as usize];
+                    eprintln!(
+                        "[ref-diag] fault bi={bi} pc={pc} op={:?} f={:?}",
+                        Op::from_code(insn.op),
+                        insn.f
+                    );
+                }
                             return ST_FAULT;
                         }
                         let v = self.regs[f[2] as usize] & mask_of(w);
@@ -1557,6 +1769,14 @@ impl<'a> Lane<'a> {
                         let sw = f[4];
                         if lo.saturating_add(w) > sw {
                             self.fault_pc = pc;
+                if std::env::var_os("XEZIM_REF_DIAG").is_some() {
+                    let insn = &self.p.insns[(b.start + pc) as usize];
+                    eprintln!(
+                        "[ref-diag] fault bi={bi} pc={pc} op={:?} f={:?}",
+                        Op::from_code(insn.op),
+                        insn.f
+                    );
+                }
                             return ST_FAULT;
                         }
                         let v = self.regs[f[2] as usize] & mask_of(w);
@@ -1572,13 +1792,15 @@ impl<'a> Lane<'a> {
                         let mask = self.elem_mask(f[0]);
                         self.regs[f[2] as usize] = 0;
                         self.set_rxz(f[2], mask);
-                    } else {
-                        let Some(r) = self.elem_ref(f[0], idx) else {
-                            self.fault_pc = pc;
-                            return ST_FAULT;
-                        };
+                    } else if let Some(r) = self.elem_ref(f[0], idx) {
                         self.regs[f[2] as usize] = self.elem_read(&r);
                         self.set_rxz(f[2], self.elem_read_xz(&r));
+                    } else {
+                        // An out-of-range or internally-X index reads as zero
+                        // on the two-state device (no X exists to expose);
+                        // the four-state plane masks the cell width as X.
+                        self.regs[f[2] as usize] = 0;
+                        self.set_rxz(f[2], if four { self.elem_mask(f[0]) } else { 0 });
                     }
                 }
                 Some(Op::ElemStore) => {
@@ -1604,6 +1826,14 @@ impl<'a> Lane<'a> {
                     } else {
                         let Some(r) = self.elem_ref(f[0], idx) else {
                             self.fault_pc = pc;
+                if std::env::var_os("XEZIM_REF_DIAG").is_some() {
+                    let insn = &self.p.insns[(b.start + pc) as usize];
+                    eprintln!(
+                        "[ref-diag] fault bi={bi} pc={pc} op={:?} f={:?}",
+                        Op::from_code(insn.op),
+                        insn.f
+                    );
+                }
                             return ST_FAULT;
                         };
                         if r.packed {
@@ -1752,6 +1982,14 @@ impl<'a> Lane<'a> {
                     } else {
                         let Some(r) = self.elem_ref(f[0], idx) else {
                             self.fault_pc = pc;
+                if std::env::var_os("XEZIM_REF_DIAG").is_some() {
+                    let insn = &self.p.insns[(b.start + pc) as usize];
+                    eprintln!(
+                        "[ref-diag] fault bi={bi} pc={pc} op={:?} f={:?}",
+                        Op::from_code(insn.op),
+                        insn.f
+                    );
+                }
                             return ST_FAULT;
                         };
                         let ev = self.elem_read(&r);
@@ -1771,6 +2009,14 @@ impl<'a> Lane<'a> {
                     } else {
                         let Some(r) = self.elem_ref(f[0], idx) else {
                             self.fault_pc = pc;
+                if std::env::var_os("XEZIM_REF_DIAG").is_some() {
+                    let insn = &self.p.insns[(b.start + pc) as usize];
+                    eprintln!(
+                        "[ref-diag] fault bi={bi} pc={pc} op={:?} f={:?}",
+                        Op::from_code(insn.op),
+                        insn.f
+                    );
+                }
                             return ST_FAULT;
                         };
                         if r.packed {
@@ -1783,11 +2029,27 @@ impl<'a> Lane<'a> {
                 Some(Op::Nop) => {}
                 None => {
                     self.fault_pc = pc;
+                if std::env::var_os("XEZIM_REF_DIAG").is_some() {
+                    let insn = &self.p.insns[(b.start + pc) as usize];
+                    eprintln!(
+                        "[ref-diag] fault bi={bi} pc={pc} op={:?} f={:?}",
+                        Op::from_code(insn.op),
+                        insn.f
+                    );
+                }
                     return ST_FAULT;
                 }
             }
             if self.overflow {
                 self.fault_pc = pc;
+                if std::env::var_os("XEZIM_REF_DIAG").is_some() {
+                    let insn = &self.p.insns[(b.start + pc) as usize];
+                    eprintln!(
+                        "[ref-diag] fault bi={bi} pc={pc} op={:?} f={:?}",
+                        Op::from_code(insn.op),
+                        insn.f
+                    );
+                }
                 return ST_NBA_OVERFLOW;
             }
             pc = next;
@@ -1809,6 +2071,9 @@ impl<'a> Lane<'a> {
         } else {
             Vec::new()
         };
+        // Wide-source semantics: the value comes from the WIDE register bank
+        // (Op::WRangeStore / Op::WRangeStoreNba). The narrow-source window
+        // splice lives in `narrow_range_store_w` (Op::RangeStoreW).
         let chunks = words_for(w);
         for i in 0..chunks {
             let live = w - i * 32;
@@ -1822,6 +2087,29 @@ impl<'a> Lane<'a> {
             }
         }
         if nba {
+            // Merge into an existing pending entry for this signal (the
+            // kernels' `find_nba` semantics): repeated range stores in one
+            // block must not grow the queue or the batch overflows where the
+            // device path does not.
+            let stride = self.p.nba_entry_words() as usize;
+            let mask_base = self.nba_mask_base();
+            if let Some(slot) = self.nba_slot(sig) {
+                let e = &mut self.nba[slot * stride..(slot + 1) * stride];
+                for word in 0..sw as usize {
+                    e[1 + word] = (e[1 + word] & !pending_mask[word])
+                        | (merged[word] & pending_mask[word]);
+                    e[mask_base + word] |= pending_mask[word];
+                }
+                if self.p.four_state {
+                    let xe = &mut self.nba_xz[slot * stride..(slot + 1) * stride];
+                    for word in 0..sw as usize {
+                        xe[1 + word] = (xe[1 + word] & !pending_mask[word])
+                            | (merged_x[word] & pending_mask[word]);
+                        xe[mask_base + word] |= pending_mask[word];
+                    }
+                }
+                return;
+            }
             if self.nba_entries() >= self.p.nba_cap as usize {
                 self.overflow = true;
                 return;
@@ -2171,11 +2459,33 @@ impl<'a> Lane<'a> {
             return;
         }
         self.nba.push(sig);
-        self.nba.push(val);
-        self.nba.push(mask);
         self.nba_xz.push(sig);
-        self.nba_xz.push(xval);
-        self.nba_xz.push(mask);
+        if self.p.reg_words == 0 {
+            self.nba.push(val);
+            self.nba.push(mask);
+            self.nba_xz.push(xval);
+            self.nba_xz.push(mask);
+        } else {
+            // Wide programs commit every entry with the fixed stride
+            // 1 + 2*reg_words, so a narrow write must be padded into that
+            // layout: value and mask occupy word 0 of their planes, every
+            // other word carries a zero mask and is never committed. The
+            // kernels locate entry slots by offset and pad implicitly; this
+            // append-mode reference has to match them explicitly, or later
+            // entries shift and commit reads garbage as a packed target.
+            self.nba.push(val);
+            self.nba_xz.push(xval);
+            for _ in 1..self.p.reg_words {
+                self.nba.push(0);
+                self.nba_xz.push(0);
+            }
+            self.nba.push(mask);
+            self.nba_xz.push(mask);
+            for _ in 1..self.p.reg_words {
+                self.nba.push(0);
+                self.nba_xz.push(0);
+            }
+        }
     }
 
     fn push_nba_wide(&mut self, sig: u32, src: u32) {
@@ -2492,6 +2802,7 @@ pub fn run_lane_with_commands(
         changed: false,
         overflow: false,
         fault_pc: 0,
+        settle_watch: Vec::new(),
     };
     let n_clocked = program.clocked_blocks().count() as u32;
     let event_mode = program.event_mode();
@@ -2597,8 +2908,20 @@ pub fn run_lane_with_commands(
         }
         lane.commit_nba();
         let mut settled = false;
+        let mut settle_it = 0u32;
+        // Snapshot of the signal plane taken at the top of each settle pass:
+        // convergence is the NET change over the pass, so a clear-then-rewrite
+        // block's intermediate stores cannot fake progress (the Ibex
+        // mhpmevent loop). Combinational writes to packed RAM are refused at
+        // admission, so the mem plane cannot change during settle.
+        let mut settle_snapshot: Vec<u32> = Vec::with_capacity(lane.sigs.len());
         for _ in 0..program.max_settle {
+            settle_it += 1;
             lane.changed = false;
+            if std::env::var_os("XEZIM_SETTLE_DIAG").is_none() {
+                settle_snapshot.clear();
+                settle_snapshot.extend_from_slice(&lane.sigs);
+            }
             for k in n_clocked..program.blocks.len() as u32 {
                 let rc = lane.run_block(k);
                 if rc != ST_OK {
@@ -2607,15 +2930,32 @@ pub fn run_lane_with_commands(
                     break 'cycles;
                 }
             }
+            if std::env::var_os("XEZIM_SETTLE_DIAG").is_none() {
+                lane.changed = settle_snapshot != lane.sigs;
+            }
             if !lane.changed {
                 settled = true;
                 break;
             }
+            if std::env::var_os("XEZIM_SETTLE_DIAG").is_some() && settle_it <= 6 {
+                let mut counts: std::collections::BTreeMap<u32, usize> =
+                    std::collections::BTreeMap::new();
+                for sg in &lane.settle_watch {
+                    *counts.entry(*sg).or_insert(0) += 1;
+                }
+                let top: Vec<_> = counts.iter().rev().take(8).collect();
+                eprintln!(
+                    "[settle-diag] it={settle_it} changed={:?}",
+                    top
+                );
+            }
+            lane.settle_watch.clear();
         }
         if !settled {
             status = ST_SETTLE;
             break;
         }
+        lane.settle_watch.clear();
         if event_mode {
             for k in 0..n_clocked {
                 let block = &program.blocks[k as usize];

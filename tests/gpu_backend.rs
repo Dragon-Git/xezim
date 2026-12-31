@@ -33,14 +33,17 @@ fn run_one_with(
     (batch.lane_signals(0).to_vec(), batch.lanes[0])
 }
 
-/// A name → value view of a lane image.
+/// A name → value view of a lane image (low word of each signal).
 fn by_name(design: &Design, values: &[u32]) -> HashMap<String, u32> {
     design
         .names
         .iter()
         .enumerate()
         .filter(|(_, n)| !n.is_empty())
-        .map(|(i, n)| (n.clone(), values[i]))
+        .map(|(i, n)| {
+            let off = design.program.signals[i].offset as usize;
+            (n.clone(), values[off])
+        })
         .collect()
 }
 
@@ -82,11 +85,19 @@ fn diff_against_cpu_with(
         design.capability_report()
     );
     let start = cpu_by_name(&sim0, &design);
-    let init: Vec<u32> = design
-        .names
-        .iter()
-        .map(|n| start.get(n).copied().unwrap_or(0))
-        .collect();
+    // Pack each signal's time-zero value into its image slot: multi-word
+    // signals occupy `words` chunks at `signals[i].offset`, so a names-1:1
+    // list would misplace every word after the first wide signal.
+    let mut init = vec![0u32; design.program.sig_stride as usize];
+    for (i, n) in design.names.iter().enumerate() {
+        let meta = &design.program.signals[i];
+        let v = start.get(n).copied().unwrap_or(0) as u64;
+        for w in 0..meta.words as usize {
+            let shift = 32 * w;
+            init[meta.offset as usize + w] =
+                if shift < 64 { (v >> shift) as u32 } else { 0 };
+        }
+    }
     let (gpu_vals, outcome) = run_one_with(&design, &init, cycles, placement);
     assert!(outcome.is_ok(), "lane faulted: {}", outcome.describe());
     assert_eq!(outcome.cycles, cycles, "lane stopped early");
@@ -1186,6 +1197,126 @@ module top;
 endmodule
 "#
     )
+}
+
+#[test]
+fn unique_case_qualifier_check_is_diagnostic_only() {
+    let body = r#"
+  reg [1:0] sel = 2'd2;
+  reg [3:0] decoded;
+  always_comb begin
+    unique case (sel)
+      2'd0: decoded = 4'd1;
+      2'd1: decoded = 4'd2;
+      2'd2: decoded = 4'd4;
+      default: decoded = 4'd8;
+    endcase
+  end
+"#;
+    let src = with_clock(body, 1);
+    let (gpu, cpu, design) = diff_against_cpu(&src, 1);
+    assert!(
+        design.rejected.is_empty(),
+        "qualifier-only block was refused:\n{}",
+        design.capability_report()
+    );
+    assert_agree(&gpu, &cpu);
+    assert_eq!(gpu["decoded"], 4);
+}
+
+#[test]
+fn constant_if_dead_arm_is_folded_out_of_admission() {
+    // Generated RTL keeps a constant generate-index guard (`if (i == 0) ...
+    // else ...`). The dead arm can hold a shape the compiled path cannot
+    // lower; folding the constant condition must drop it rather than refuse
+    // the whole block.
+    let body = r#"
+  reg [31:0] cnt = 0;
+  always @(posedge clk) begin
+    if (32'd1 == 32'd0) begin
+      $finish;
+    end else begin
+      cnt <= cnt + 32'd1;
+    end
+  end
+"#;
+    let src = with_clock(body, 3);
+    let (gpu, cpu, design) = diff_against_cpu(&src, 3);
+    assert!(
+        design.rejected.is_empty(),
+        "dead constant-if arm was refused:\n{}",
+        design.capability_report()
+    );
+    assert_agree(&gpu, &cpu);
+    assert_eq!(gpu["cnt"], 3);
+}
+
+#[test]
+fn display_only_statement_is_diagnostic_on_gpu_path() {
+    // A `$display` that cannot affect RTL state must not keep its block out
+    // of the device program. The CPU simulator still executes the statement.
+    let body = r#"
+  reg [31:0] cnt = 0;
+  always @(posedge clk) begin
+    cnt <= cnt + 32'd1;
+    if (cnt == 32'hFFFF_FFFF) $display("unreachable %0d", cnt);
+  end
+"#;
+    let src = with_clock(body, 5);
+    let (gpu, cpu, design) = diff_against_cpu(&src, 5);
+    assert!(
+        design.rejected.is_empty(),
+        "display-only block was refused:\n{}",
+        design.capability_report()
+    );
+    assert_agree(&gpu, &cpu);
+    assert_eq!(gpu["cnt"], 5);
+}
+
+#[test]
+fn finish_task_stops_device_run() {
+    // `$finish` lowers to a device stop request: the lane's status turns
+    // ST_FINISH and the batch stops that lane at the finishing cycle, before
+    // NBA commit — the same abort point the four-state interpreter uses, so
+    // the final `cnt` matches the CPU model bit for bit.
+    let body = r#"
+  reg [31:0] cnt = 0;
+  always @(posedge clk) begin
+    cnt <= cnt + 32'd1;
+    if (cnt == 32'd3) $finish;
+  end
+"#;
+    let src = with_clock(body, 10);
+    let mut sim0 = xezim::simulate(&src, 0).expect("elaboration");
+    sim0.prepare_gpu_time_zero();
+    let design = sim0.gpu_design();
+    assert!(
+        design.rejected.is_empty(),
+        "finish block should admit:\n{}",
+        design.capability_report()
+    );
+    assert_eq!(design.program.clocked_blocks().count(), 1);
+    let start = cpu_by_name(&sim0, &design);
+    let init: Vec<u32> = design
+        .names
+        .iter()
+        .map(|n| start.get(n).copied().unwrap_or(0))
+        .collect();
+    for placement in [driver::Placement::Private, driver::Placement::Memory] {
+        let (vals, outcome) = run_one_with(&design, &init, 10, placement);
+        assert!(
+            outcome.is_finished(),
+            "lane should stop on $finish: {}",
+            outcome.describe()
+        );
+        assert_eq!(outcome.cycles, 3, "finish fires on the cnt==3 edge");
+        let gpu = by_name(&design, &vals);
+        assert_eq!(gpu["cnt"], 3, "the finishing cycle's NBA is discarded");
+    }
+    // The CPU interpreter stops at the same point with the same state.
+    let sim1 = xezim::simulate(&src, max_time(10)).expect("cpu simulation");
+    let cpu = cpu_by_name(&sim1, &design);
+    assert_eq!(cpu["cnt"], 3, "CPU also stops before the NBA region");
 }
 
 #[test]
@@ -5660,4 +5791,187 @@ fn cpu_baseline_rejects_mismatched_or_empty_batch_inputs() {
     assert!(manifest::cpu_baseline(&program, &[], 3, 3, 0).is_err());
     assert!(manifest::cpu_baseline(&program, &[Vec::new()], 3, 3, 0).is_err());
     assert!(manifest::cpu_baseline(&program, &[vec![0x11]], 0, 3, 0).is_err());
+}
+
+#[test]
+fn wide_reduction_xor_matches_cpu() {
+    let body = r#"
+  reg [79:0] x = 0;
+  wire px;
+  assign px = ^x;
+  always @(posedge clk) x <= {x[78:0], 1'b1};
+"#;
+    let src = with_clock(body, 9);
+    let (gpu, cpu, design) = diff_against_cpu(&src, 9);
+    assert!(
+        design.rejected.is_empty(),
+        "wide reduction xor was refused:\n{}",
+        design.capability_report()
+    );
+    assert_agree(&gpu, &cpu);
+    assert_eq!(gpu["px"], 1, "nine set bits have odd parity");
+}
+
+#[test]
+fn signed_multiply_width_35_and_extension_match_cpu() {
+    let body = r#"
+  reg [15:0] op_a = 16'hF123;
+  reg [15:0] op_b = 16'h8001;
+  reg sign_a = 1'b1;
+  reg sign_b = 1'b0;
+  reg [31:0] acc = 32'h23456789;
+  reg [31:0] low = 0;
+  reg [2:0] high = 0;
+  always_comb begin
+    logic signed [34:0] mac;
+    mac = $signed({sign_a, op_a}) * $signed({sign_b, op_b}) + $signed({3'b000, acc});
+    low = mac[31:0];
+    high = mac[34:32];
+  end
+"#;
+    let src = with_clock(body, 2);
+    let (gpu, cpu, design) = diff_against_cpu(&src, 2);
+    assert!(
+        design.rejected.is_empty(),
+        "signed 35-bit multiply was refused:\n{}",
+        design.capability_report()
+    );
+    assert_agree(&gpu, &cpu);
+}
+
+#[test]
+fn dynamic_array_element_bit_store_matches_cpu() {
+    let body = r#"
+  reg [1:0] sel = 2'b10;
+  reg [31:0] m [0:1] = '{32'h5555, 32'haaaa};
+  always_comb begin
+    m[0][sel[0]] = 1'b1;
+    m[1][sel[1]] = 1'b1;
+  end
+"#;
+    let src = with_clock(body, 2);
+    let (gpu, cpu, design) = diff_against_cpu(&src, 2);
+    assert!(
+        design.rejected.is_empty(),
+        "dynamic array bit store was refused:\n{}",
+        design.capability_report()
+    );
+    assert_agree(&gpu, &cpu);
+}
+
+#[test]
+fn wide_direct_copy_updates_upper_word() {
+    // A 33..64-bit continuous assign must use the two-word wide bank; the
+    // narrow FastDirectCopy lowering left the upper word stale (review
+    // Critical).
+    let body = r#"
+  reg [15:0] sel = 16'd1;
+  reg [47:0] src = 48'h0000_badc_0ffe;
+  wire [47:0] dst = src;
+  always @(posedge clk) begin
+    if (sel == 16'd1) src <= 48'h1234_5678_9abc;
+  end
+"#;
+    let src = with_clock(body, 6);
+    let (gpu, cpu, design) = diff_against_cpu(&src, 6);
+    assert!(
+        design.rejected.is_empty(),
+        "wide direct copy was refused:\n{}",
+        design.capability_report()
+    );
+    assert_agree(&gpu, &cpu);
+}
+
+#[test]
+fn mixed_width_top_mask_and_reduction_match_cpu() {
+    // reg_words is the lane-wide maximum: a 40-bit value's reduction, top
+    // mask and wide logical shift must ignore stale words above its own
+    // width. `shf` exercises WShr; the GPU/refcpu images are compared whole,
+    // and the CPU subset (every signal except `shf`) is checked against the
+    // four-state interpreter — whose `>>` on >32-bit operands is broken
+    // (tracked separately) and cannot serve as a reference.
+    let body = r#"
+  reg [63:0] wide_holder = 64'h7f7f_7f7f_7f7f_7f7f;
+  reg [39:0] val = 40'hf_ffff_ffff;
+  wire all_ones = &val;
+  wire [23:0] snip = wide_holder[63:40];
+  wire [39:0] shf = val >> 1;
+  always @(posedge clk) begin
+    wide_holder <= wide_holder + 1;
+  end
+"#;
+    let src = with_clock(body, 5);
+    let mut sim0 = xezim::simulate(&src, 0).expect("elaboration");
+    sim0.prepare_gpu_time_zero();
+    let design = sim0.gpu_design();
+    assert!(
+        design.rejected.is_empty(),
+        "mixed-width design was refused:\n{}",
+        design.capability_report()
+    );
+    // Pack from the raw time-zero values: `cpu_by_name` truncates to u32 and
+    // would zero the upper words of multi-word signals.
+    let mut init = vec![0u32; design.program.sig_stride as usize];
+    for (i, n) in design.names.iter().enumerate() {
+        let meta = &design.program.signals[i];
+        let v = sim0
+            .get_signal_value(n)
+            .and_then(|v| v.to_u64())
+            .unwrap_or(0);
+        for w in 0..meta.words as usize {
+            let shift = 32 * w;
+            init[meta.offset as usize + w] = if shift < 64 { (v >> shift) as u32 } else { 0 };
+        }
+    }
+    let reference = refcpu::run_lane(&design.program, &init, 5);
+    assert_eq!(
+        reference.outcome.unwrap().status,
+        refcpu::ST_OK,
+        "refcpu lane faulted"
+    );
+    for placement in [driver::Placement::Private, driver::Placement::Memory] {
+        let (vals, outcome) = run_one_with(&design, &init, 5, placement);
+        assert!(
+            outcome.is_ok(),
+            "lane faulted on {placement:?}: {}",
+            outcome.describe()
+        );
+        assert_eq!(
+            vals, reference.signals,
+            "GPU image must match the refcpu oracle on {placement:?}"
+        );
+    }
+    // CPU agreement for the subset the interpreter computes correctly.
+    let sim1 = xezim::simulate(&src, max_time(5)).expect("cpu simulation");
+    let (vals, _outcome) = run_one_with(&design, &init, 5, driver::Placement::Private);
+    let gpu = by_name(&design, &vals);
+    let cpu = cpu_by_name(&sim1, &design);
+    for name in ["all_ones", "snip", "val", "wide_holder"] {
+        assert_eq!(
+            gpu[name], cpu[name],
+            "{name}: gpu={:#x} cpu={:#x}",
+            gpu[name], cpu[name]
+        );
+    }
+}
+
+#[test]
+fn arithmetic_shr_by_zero_matches_cpu() {
+    let body = r#"
+  reg signed [7:0] v = -8'd5;
+  reg [3:0] amt = 4'd0;
+  reg signed [7:0] out = 0;
+  always @(posedge clk) begin
+    out <= v >>> amt;
+    amt <= amt + 4'd1;
+  end
+"#;
+    let src = with_clock(body, 5);
+    let (gpu, cpu, design) = diff_against_cpu(&src, 5);
+    assert!(
+        design.rejected.is_empty(),
+        "ashr-by-0 was refused:\n{}",
+        design.capability_report()
+    );
+    assert_agree(&gpu, &cpu);
 }

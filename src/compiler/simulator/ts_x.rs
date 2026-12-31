@@ -621,6 +621,17 @@ impl Simulator {
                             }
                         );
                     }
+                    TsInsn::SExt { r, from, to } => {
+                        let mask_to = if *to >= 64 { u64::MAX } else { (1u64 << *to) - 1 };
+                        let (sv, sx) = (v!(*r), x!(*r));
+                        let sign = (sv >> (*from - 1)) & 1;
+                        let mask_to = mask_to;
+                        let ext = if sign != 0 { !((1u64 << *from) - 1) & mask_to } else { 0 };
+                        let sx_lo = sx & if *from >= 64 { u64::MAX } else { (1u64 << *from) - 1 };
+                        let sign_x = (sx >> (*from - 1)) & 1;
+                        let ext_x = if sign_x != 0 { !((1u64 << *from) - 1) & mask_to } else { 0 };
+                        set!(*r, ((sv | ext) & mask_to, (sx_lo | ext_x) & mask_to));
+                    }
                     TsInsn::Mod { d, a, b, mask } => {
                         let (av, ax, bv, bx) = (v!(*a), x!(*a), v!(*b), x!(*b));
                         set!(
@@ -1102,6 +1113,11 @@ impl Simulator {
                     | TsInsn::WaitDelayInt { .. }
                     | TsInsn::WRedOr { .. }
                     | TsInsn::WRedAnd { .. }
+                    | TsInsn::WRedXor { .. }
+                    | TsInsn::WShl { .. }
+                    | TsInsn::WShr { .. }
+                    | TsInsn::ElemBitStore(..)
+                    | TsInsn::Finish
                     | TsInsn::WSel { .. }
                     | TsInsn::WLoadSig { .. }
                     | TsInsn::WConst { .. }

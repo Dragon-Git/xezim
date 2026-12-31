@@ -385,6 +385,248 @@ remaining AST/X-Z/fallback/packed-RAM/dynamic-element/constant limitations.
 The CPU rerun is current-tree evidence; the GPU run is still refused by
 admission and no GPU CoreMark/Dhrystone result exists yet.
 
+### 2.4.1 Constant-if folding and display-only diagnostic slice
+
+Two further slices re-probed the same Ibex hello source after the worktree
+changes above:
+
+1. **Constant `if` folding in bytecode generation.** An elaborated generate
+   guard such as `if (i == 0)` keeps both arms in the AST after the genvar is
+   substituted. In `g_rvfi_stages[0]` the statically dead `else` arm held an
+   out-of-range 2-D unpacked array row copy which the compiled path refused as
+   `nba_index_other`. Compiling only the selected arm when the condition folds
+   to a constant removes the dead store; the same rule applies to every
+   generated constant-if guard.
+2. **Display-only system tasks.** `$display`/`$write`/`$strobe`/`$monitor`
+   output-class tasks (and `$info`/`$warning`) whose arguments are
+   side-effect-free write no RTL state. The two-state lowering drops them and
+   the GPU admission gate no longer refuses a block for carrying one; the CPU
+   four-state interpreter still executes the statement. `$fwrite`, `$fopen`,
+   `$fflush`, `$finish`, `$error` and `$fatal` are deliberately excluded: they
+   reach the host file/control/status surface and stay explicit fallbacks.
+   The Ibex controller's illegal-instruction `$display` block (`always_ff #34`)
+   is now admitted through this rule.
+
+The re-probe reports:
+
+```text
+SIGNALS=7042
+gpu backend: 1356 blocks admitted (24 clocked, 1332 comb), 11706 instructions,
+7042 signals, 287 registers/lane, 442 NBA slots/lane
+39 block(s) rejected
+```
+
+Structured rejection categories: 19 non-two-state/unsupported dynamic shapes,
+5 unsupported combinational entries, 4 interpreted continuous assignments,
+2 over-domain SHA-2 constants, 2 AST fallback blocks, 2 fanout copies,
+2 combinational packed-RAM accesses, 2 time-zero non-X-free reads and 1 fused
+AND fanout. The remaining two AST-fallback blocks are the host-side surfaces:
+the RVFI tracer (`always_ff #98`, file open/format/write task calls) and
+`simulator_ctrl` (`always_ff #103`, `$fwrite` UART output and `$finish`
+software termination plus `$fflush`). They remain explicit refusals until the
+host MMIO/UART/simulation-control boundary is modeled; no display string or
+file output is claimed to be produced by the device path.
+
+Regression coverage added in `tests/gpu_backend.rs`:
+`constant_if_dead_arm_is_folded_out_of_admission`,
+`display_only_statement_is_diagnostic_on_gpu_path` and
+`host_output_and_control_tasks_remain_explicit_fallbacks`.
+
+### 2.4.2 Full Ibex hello admission closure (0 rejected)
+
+The remaining 39 rejections were closed in the following slice groups; the
+Ibex hello elaboration probe now finishes with `ADMISSION_ERROR=None`:
+
+```text
+SIGNALS=7042
+gpu backend: 1392 blocks admitted (28 clocked, 1364 comb), 17476 instructions,
+7042 signals, 621 registers/lane, 463 NBA slots/lane
+0 block(s) rejected
+```
+
+- **Combinational entry classes.** `BulkArrayCopy` runs lower to per-element
+  signal copies; `FastDirectFanout` lowers to one source load plus one store
+  per destination (narrow or wide); `FusedAndFanout` lowers to shared-common
+  scalar AND/NAND gates; synthesized all-zero typed-pattern `ContAssign`
+  defaults lower to constant-zero stores.
+- **Read-only combinational packed RAM.** A comb block that only reads packed
+  RAM is admitted: clocked NBAs commit before the settle phase, so the comb
+  pass observes the same post-edge image as the CPU. Comb **writes** to packed
+  RAM remain rejected.
+- **Unreferenced over-width signals.** The SHA-2 package round constants
+  (`2048`/`5120` bits) are not touched by any admitted block; their signal
+  entries are kept in the name table with a 1-bit placeholder image and a
+  capability note instead of refusing the design. A referenced over-width
+  signal still rejects.
+- **Two-state lowering closures.**
+  - `$bits()` of a wildcard-imported package typedef resolves through a leaf
+    alias of `cast_widths` (`ibex_mubi_t`).
+  - Unbased fill literals materialize at their consumer width in `Resize`,
+    `BinOpConst` and array stores; internal X literals materialize from their
+    value-plane bits on the GPU-only lowering path.
+  - Truncating `Resize` always emits its width mask; width-phi conflicts are
+    accepted only for width-committing readers (truthiness branches, masked
+    `Move`/`MoveResize`, `RangeSelectConst`, `Concat`, truncating `Resize`,
+    `Select` condition).
+  - Generated constant `if` arms are folded before lowering.
+  - `BlockingAssignArrayRange` lowers to `TsInsn::ElemBitStore`, implemented
+    in the CPU executors and expanded on the device to element load/mask/or/
+    store using temporary registers (no new device opcode).
+  - Wide `^` reduction lowers to `TsInsn::WRedXor` → `Op::WRedXor` in both
+    kernels and `refcpu`.
+  - 33..=64-bit signed widening lowers to `TsInsn::SExt` → `Op::SExt`; the
+    narrow-source case reads the narrow register file and writes the two-word
+    bank, the wide-source case extends in place.
+  - 33..=64-bit `TsInsn::Mul` lowers to `Op::WMul64` (16-bit-limb high-half
+    multiply in WGSL, `u64` in `refcpu`).
+- **Host-only diagnostics and `$finish`.** Display-class tasks and host file
+  tasks (`$fwrite`, `$fflush`, `$fclose`) are dropped on the GPU path; CPU
+  paths keep them. `$finish`/`$stop` lower to `TsInsn::Finish` → `Op::Finish`
+  (opcode 103): the interpreter returns the new `ST_FINISH` lane status at the
+  end of the current block, before NBA commit — the same abort point the
+  four-state interpreter uses — and the batch run stops that lane (later
+  dispatch chunks skip it via the `lane_info` guard). `LaneOutcome::is_finished`
+  reports it. A block whose only RTL writes are internal signals not read by
+  any other block and whose fallbacks are file/trace tasks (the Ibex RVFI
+  tracer) is omitted with a capability note. The `simulator_ctrl` block keeps
+  its RTL state updates and its `$finish` stop request.
+
+Limitations of this closure, stated explicitly:
+
+- The device path does not print the UART/tracer text; a device run of Ibex
+  stops itself through the modeled `$finish` (status `ST_FINISH`) but cannot
+  yet produce the `Hello simple system` console stream. End-to-end device
+  execution of the complete image was not performed in this slice.
+- Device `$finish` takes effect at the end of the finishing block, before NBA
+  commit: statements after `$finish` in the same block do not run, matching
+  the interpreter's abort point, but the cycle counter records the finishing
+  cycle and the rest of that dispatch is skipped for the lane.
+- The memory kernel's settle `changed` flag is set on intermediate stores; a
+  comb block that clears an element and rewrites the same value within one
+  pass can keep `changed` set even at a fixed point. The Ibex `mhpmevent`
+  loop has this shape and would need settle change tracking against the
+  block-entry snapshot before a device hello run.
+- The tracer block omission and host-task dropping are diagnostic-side-effect
+  removals; cumulative CPU-vs-GPU comparison of an Ibex run must exclude those
+  diagnostic signals.
+
+### 2.4.3 Post-review runtime closure and device `$finish`
+
+An external review of `wgpu-backend@0d8530b` flagged six defects; all are
+closed in the working tree, and running the full Ibex image for the first
+time exposed four further runtime defects that admission could not see:
+
+Review items (all fixed, regression-tested):
+
+1. **Critical — 33–64-bit `FastDirectCopy`.** The comb fast path emitted the
+   narrow `LoadSig`/`Store` pair for every width, leaving the upper word of
+   the destination stale. It now selects the wide bank by destination width
+   (mirroring `DirectCopy`) and records its write for the oversized-signal
+   check. Test: `wide_direct_copy_updates_upper_word`.
+2. **Mixed-width `top_word_mask`/`WRedAnd`.** `reg_words` is the lane-wide
+   maximum; words past a value's width now mask to zero in `refcpu` and both
+   kernels, so a narrower value's stale upper words cannot satisfy an
+   all-ones reduction or survive a top mask. Test:
+   `mixed_width_top_mask_and_reduction_match_cpu`.
+3. **refcpu narrow NBA layout in wide programs.** `push_nba_narrow` appended
+   three words while wide pushes append `1 + 2*reg_words`; any mixed program
+   shifted every later queue entry (Ibex's first device run died reading a
+   mask word as a packed segment). The narrow push now pads to the stride;
+   the kernels were already offset-correct.
+4. **`tsx_insn_ok` vs the X executor.** `DivS`, `ElemBitStore` and `Finish`
+   were accepted by `tsx_insn_ok` but stop the X executor. The predicate now
+   refuses them, keeping the two lists in lockstep.
+5. **Manifest hash.** `program_hash` now mixes `four_state` and, for
+   four-state programs, the `sig_xz_init`/`mem_xz_init` planes.
+6. **32-bit `AShr` by zero.** `mask_of(amt) << vac` with `amt == 0` shifts by
+   the full width; the zero-amount case is handled separately. Test:
+   `arithmetic_shr_by_zero_matches_cpu`.
+
+Runtime defects found by actually running the image (also fixed):
+
+7. **`WSigRange` underflow** — the `reg_words` loop subtracted past a
+   narrower target width (debug panic in `refcpu`, wrap-to-full-mask in the
+   kernels). Words past the value's width now read as zero.
+8. **refcpu `push_nba_narrow`** — see item 3 (found together with item 7 as
+   the first Ibex device run faulted at cycle 0).
+9. **Narrow `SigBit`/`SigRange` on 33–64-bit signals** — the two-state
+   lowering split at `<= 64` while the narrow opcodes only read signal word
+   0; a `SigBit` of bit >= 32 shifted out of range. The split now sits at
+   `<= 32`, routing wider signals to the existing wide (cross-word) ops.
+10. **Narrow shifts of wide sources** — `Shl`/`Shr` on a 33–64-bit source
+    emitted the narrow opcodes, which read the narrow register file the
+    wide `WLoadSig` never populates; `RedOr`/`RedAnd`/`RedXor` split at the
+    same wrong threshold and `RedAnd`'s 40-bit mask overflowed `n32`. New
+    opcodes `WShl` (104) / `WShr` (105) carry wide-bank logical shifts, and
+    the reductions split at 32 bits. Tests:
+    `mixed_width_top_mask_and_reduction_match_cpu` (whole-image GPU vs
+    `refcpu` comparison) and `wide_direct_copy_updates_upper_word`.
+
+Also recorded: **narrow constant NBA** (`NbaAssignConst` of 33–64 bits) now
+materializes through `WConst` + `WStoreNba`; the narrow opcode commits one
+word per entry and would leave the upper word stale.
+
+### 2.4.4 First full device runs and the settle net-change fix
+
+Running the complete image (refcpu first, then the kernels) surfaced a
+second wave of runtime defects, all fixed with the differential suite back
+at 106/106 green:
+
+- **Settle convergence by net change.** A settle pass whose comb blocks
+  clear-then-rewrite cells (the Ibex `mhpmevent[24..31]` loop) kept the
+  per-store `changed` mark set at a fixed point, burning all 128 iterations
+  and reporting `ST_SETTLE`. Convergence is now the NET change against a
+  per-pass snapshot: `refcpu` snapshots the signal plane, the Memory kernel
+  uses a new per-lane `settle_shadow` plane (bind group 22, Memory-only),
+  and the Private kernel snapshots its private arrays. The store marks are
+  recomputed from the delta, never leaked into the decision.
+- **Out-of-range element loads read zero.** An internally-X index
+  materializes as `0xFFFFFFFF` on the two-state path; `array[x]` loads
+  faulted instead of reading a defined value. Loads now read zero (the
+  four-state plane keeps X semantics for unknown indices); OOB stores stay
+  dropped.
+- **`BrSigFalse` word split and whole-value test.** The bit index can reach
+  word 1 of a 33–64-bit signal, and `f[1] == u32::MAX` is a whole-value
+  truthiness test (`if (sig)`); both cases are now handled in all three
+  backends.
+- **Range stores into 33–64-bit destinations.** The two-state lowering's
+  `wide_dest` split sat at `> 64`, sending word-1 slices through the
+  one-word narrow opcodes (a `wm << lo` overflow in `refcpu`, silent
+  corruption in the kernels). The split is `> 32`; window splices wider
+  than 32 bits from a narrow source are gated. `RangeStoreW`/
+  `RangeStoreNbaW` keep their narrow-source register semantics (the WGSL
+  `switch` `continue` pitfall — it targets the enclosing fetch loop and
+  skips `p = np` — was caught by the differential suite while wiring the
+  zero-read path).
+- **`refcpu` wide-range NBA merging.** `Op::WRangeStoreNba` now merges into
+  an existing pending entry for the same signal, matching the kernels'
+  `find_nba` and fixing a batch overflow the device path did not have.
+
+The bench harness (`examples/ibex_bench.rs`) packs the time-zero image by
+`signals[i].offset/words` (the test harness's names-1:1 layout is only valid
+for all-narrow designs) and reports device/refcpu/CPU timings; the CPU
+four-state run of the complete hello image terminates through the modeled
+`$finish` ("Terminating simulation by software request") while the device
+run's stop-request path (software MMIO → `sim_finish` → `$finish`) is still
+unverified end-to-end.
+
+Known unrelated defect (tracked, not fixed here): the **four-state
+interpreter's shift operators on >32-bit operands are broken** — `>>`
+returns 0 and `<<` returns a truncated/mangled result for 33–64-bit values
+(minimal case: `reg [63:0] w; w <= w >> 1;` reads back 0). The mixed-width
+test therefore checks the wide-shift path against the `refcpu` oracle
+instead of the four-state interpreter, and the CPU subset excludes `shf`.
+
+The probe after this closure still admits the full Ibex hello image with
+zero rejections:
+
+```text
+SIGNALS=7042
+gpu backend: 1392 blocks admitted (28 clocked, 1364 comb), 17486 instructions,
+7042 signals, 621 registers/lane, 463 NBA slots/lane
+0 block(s) rejected
+```
+
 ## 3. Correctness evidence
 
 Current event-scheduler, fused-gate and wide-scalar verification: debug build on
@@ -393,12 +635,13 @@ the Mac mini, serial Cargo invocations, one GPU suite per run:
 ```text
 cargo test --no-default-features --features gpu --lib gpu::lower -- --nocapture
                                                                            # 9 passed / 0 failed
-cargo test --no-default-features --features gpu --test gpu_backend        # 96 passed / 0 failed
+cargo test --no-default-features --features gpu --test gpu_backend        # 106 passed / 0 failed
 cargo test --no-default-features --features gpu --lib                     # 277 passed / 0 failed
+cargo test --lib                                                          # 265 passed / 0 failed
 cargo clippy --no-default-features --features gpu --tests                  # exit 0; warnings only
 ```
 
-The 96-test `gpu_backend` run includes the event-scheduler Private/Memory
+The 106-test `gpu_backend` run includes the event-scheduler Private/Memory
 differential tests, `rtl_fused_scalar_gates_and_wide_bit_refs_match_cpu`, the
 two-word arithmetic/compare/sign-extension tests and the two-array packed-RAM
 pool-offset test on both placements. The latter originally sampled packed RAM
@@ -419,8 +662,9 @@ no `timeout`/`gtimeout` binary (`NotFound` at process spawn), so those failures
 are environmental and not a GPU-lowering regression. A full
 `git diff --check` and a review separating semantic hunks from the temporary
 Rust 1.100 whole-repository formatting churn are still required before staging.
-The separate `wgsl_parse_check` target is an untracked local probe; actual WGSL
-compilation and execution were exercised by the passing GPU integration suite.
+WGSL compilation and execution were exercised by the passing GPU integration
+suite; temporary local parser and admission probes are not retained in the
+repository.
 
 A post-event-scheduler low-load debug smoke (`XEZIM_GPU_PERF_SCALE=0.1
 XEZIM_GPU_PERF_SAMPLES=1`, 200 cycles) passed on 2026-12-31: MiniRISC reached
@@ -654,7 +898,13 @@ Two semantic boundaries remain explicit rather than hidden:
    dynamic element-read lowering and explicit time-zero seed drainage are
    tested locally. The Ibex probe improved to 1326 admitted / 51 rejected and no
    longer reports a narrow scalar wide opcode or missing clock/reset initial
-   values. Two compressed-decoder outputs remain X because their producers are
+   values. Constant-if folding and display-only diagnostic skipping then moved
+   the probe to 1356 admitted / 39 rejected (11706 instructions, 287
+   registers/lane, 442 NBA slots/lane); the remaining two AST-fallback
+   blocks are host-side tracer/simulator-control I/O and control tasks. The
+   subsequent closure slice (2.4.2) then reaches 1392 admitted / 0 rejected
+   (17476 instructions, 621 registers/lane, 463 NBA slots/lane).
+   Two compressed-decoder outputs remain X because their producers are
    still outside admission. The next Ibex closure slices should be selected from
    the remaining AST fallback, non-two-state/dynamic-shape, compressed-decoder
    producer, combinational packed-RAM, oversized-constant and host

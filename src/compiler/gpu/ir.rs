@@ -322,6 +322,21 @@ pub enum Op {
     /// Two-word two's-complement negation for 33..=64-bit values. `f[2]` is
     /// the destination width.
     WNeg64 = 99,
+    /// `reg[d] = XOR-reduction of every word of wreg[s] (0/1)`.
+    WRedXor = 100,
+    /// In-place sign extension of a 33..=64-bit wide-bank scalar:
+    /// `wreg[r]` becomes sign_extend(wreg[r], f[1]) masked to `f[2]` bits.
+    SExt = 101,
+    /// `wreg[d] = (wreg[a] * wreg[b]) mod 2^w` (low 64 bits of a 33..=64-bit
+    /// product, masked to `f[3]` bits).
+    WMul64 = 102,
+    /// The lane executed `$finish`/`$stop`: the interpreter returns
+    /// `ST_FINISH` and the batch run stops the lane at the current cycle.
+    Finish = 103,
+    /// `wreg[d] = wreg[a] << regs[b]`, masked to `f[3]` bits (wide bank).
+    WShl = 104,
+    /// `wreg[d] = wreg[a] >> regs[b]` (logical), masked to `f[3]` bits.
+    WShr = 105,
 }
 
 impl Op {
@@ -332,7 +347,7 @@ impl Op {
     /// Decode, or `None` for a word this build does not know. A shader that
     /// sees such a word faults instead of skipping it.
     pub fn from_code(code: u32) -> Option<Op> {
-        if code > Op::WNeg64.code() {
+        if code > Op::WShr.code() {
             return None;
         }
         // SAFETY-free: the enum is `repr(u32)` with contiguous discriminants

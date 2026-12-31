@@ -577,7 +577,17 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             }
         }
         T::Mul { d, a, b, mask } => {
-            lw.emit(Op::Mul, [*d as u32, *a as u32, *b as u32, n32(*mask)?, 0])
+            if let Some(w) = lw.scalar64_width(*d, *mask) {
+                if w > 64 {
+                    return Err(Reject::Wide(w));
+                }
+                lw.ensure_wide64(*a)?;
+                lw.ensure_wide64(*b)?;
+                lw.track_wide(w)?;
+                lw.emit(Op::WMul64, [*d as u32, *a as u32, *b as u32, w, 0]);
+            } else {
+                lw.emit(Op::Mul, [*d as u32, *a as u32, *b as u32, n32(*mask)?, 0])
+            }
         }
         T::Mod { d, a, b, mask } => {
             lw.emit(Op::Mod, [*d as u32, *a as u32, *b as u32, n32(*mask)?, 0])
@@ -850,7 +860,23 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
         }
         T::ConstStoreNba { sig, v, w } => {
             lw.nba_writes += 1;
-            lw.emit(Op::ConstStoreNba, [*sig, n32(*v)?, *w, 0, 0]);
+            if *w > 32 {
+                // A 33..64-bit constant NBA must go through the wide bank:
+                // the narrow opcode commits one word per entry, and the
+                // narrow pad's zero mask would leave the upper word stale.
+                if *w > 64 {
+                    return Err(Reject::Wide(*w));
+                }
+                let t = lw.tmp();
+                let offset = lw.const_words.len() as u32;
+                lw.const_words.push((*v & u64::from(u32::MAX)) as u32);
+                lw.const_words.push((*v >> 32) as u32);
+                lw.track_wide(64)?;
+                lw.emit(Op::WConst, [t, offset, 2, 0, 0]);
+                lw.emit(Op::WStoreNba, [*sig, t, *w, 0, 0]);
+            } else {
+                lw.emit(Op::ConstStoreNba, [*sig, n32(*v)?, *w, 0, 0]);
+            }
         }
         T::RangeStore {
             sig,
@@ -936,6 +962,27 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
         T::ElemStore(op) => {
             let off = elem_desc(lw, op.first, op.lo, op.hi, op.mask, op.w)?;
             lw.emit(Op::ElemStore, [off, op.idx as u32, op.s as u32, op.w, 0]);
+        }
+        T::ElemBitStore(b) => {
+            let (first, lo, hi, idx, bit, s, w) = (&b.first, &b.lo, &b.hi, &b.idx, &b.bit, &b.s, &b.w);
+            if *w == 0 || *w > 32 {
+                return Err(Reject::Element);
+            }
+            let elem_mask = if *w == 32 { u32::MAX } else { (1u32 << *w) - 1 };
+            let off = elem_desc(lw, *first, *lo, *hi, elem_mask as u64, *w)?;
+            let t_old = lw.tmp();
+            let t_one = lw.tmp();
+            let t_sh = lw.tmp();
+            let t_nsh = lw.tmp();
+            let t_v = lw.tmp();
+            lw.emit(Op::ElemLoad, [off, *idx as u32, t_old, *w, 0]);
+            lw.emit(Op::Const, [t_one, 1, 0, 0, 0]);
+            lw.emit(Op::Shl, [t_sh, t_one, *bit as u32, *w, elem_mask]);
+            lw.emit(Op::Not, [t_nsh, t_sh, elem_mask, 0, 0]);
+            lw.emit(Op::And, [t_old, t_old, t_nsh, 0, 0]);
+            lw.emit(Op::Shl, [t_v, *s as u32, *bit as u32, *w, elem_mask]);
+            lw.emit(Op::Or, [t_old, t_old, t_v, 0, 0]);
+            lw.emit(Op::ElemStore, [off, *idx as u32, t_old, *w, 0]);
         }
         T::ElemStoreNba(op) => {
             lw.nba_writes += 1;
@@ -1225,6 +1272,12 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             lw.emit(Op::WSel, [*d as u32, *c as u32, *a as u32, *b as u32, 0]);
         }
         T::WRedOr { d, s } => lw.emit(Op::WRedOr, [*d as u32, *s as u32, 0, 0, 0]),
+        T::WRedXor { d, s } => lw.emit(Op::WRedXor, [*d as u32, *s as u32, 0, 0, 0]),
+        T::Finish => lw.emit(Op::Finish, [0, 0, 0, 0, 0]),
+        T::SExt { r, from, to } => {
+            lw.track_wide(*to as u32)?;
+            lw.emit(Op::SExt, [*r as u32, *from as u32, *to as u32, 0, 0]);
+        }
         T::WRedAnd { d, s, w } => {
             lw.track_wide(*w as u32)?;
             lw.emit(Op::WRedAnd, [*d as u32, *s as u32, *w as u32, 0, 0]);
@@ -1279,6 +1332,14 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             lw.track_wide(*w)?;
             lw.emit(Op::WAShr, [*d as u32, *s as u32, *amt as u32, *w, 0]);
         }
+        T::WShl { d, a, b, w } => {
+            lw.track_wide(*w as u32)?;
+            lw.emit(Op::WShl, [*d as u32, *a as u32, *b as u32, *w as u32, 0]);
+        }
+        T::WShr { d, a, b, w } => {
+            lw.track_wide(*w as u32)?;
+            lw.emit(Op::WShr, [*d as u32, *a as u32, *b as u32, *w as u32, 0]);
+        }
         T::WConcat { d, parts } => {
             let total: u32 = parts.iter().map(|(_, w, _)| *w as u32).sum();
             lw.track_wide(total)?;
@@ -1305,9 +1366,13 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
         T::WaitEdge { .. } | T::WaitDelayRaw { .. } | T::WaitDelayInt { .. } | T::DelayNba(_) => {
             return Err(Reject::Timing);
         }
-        T::CovHit(_) | T::QualCheck(_) | T::QualViolation(_) => {
-            return Err(Reject::Opcode("coverage/qualifier"));
-        }
+        T::CovHit(_) => return Err(Reject::Opcode("coverage")),
+        // The host two-state executor evaluates qualifier overlap and reports
+        // violations. The device batch path intentionally omits these checks:
+        // they have no RTL state effect, and the CPU reference remains the
+        // semantic oracle for functional mismatches.
+        T::QualCheck(_) => {}
+        T::QualViolation(_) => return Err(Reject::Opcode("qualifier violation")),
         T::FAdd { .. }
         | T::FSub { .. }
         | T::FMul { .. }

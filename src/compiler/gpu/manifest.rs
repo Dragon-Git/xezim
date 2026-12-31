@@ -149,6 +149,10 @@ pub fn program_hash(program: &Program) -> u64 {
     hash = mix_u32(hash, program.reg_words);
     hash = mix_u32(hash, program.sig_stride);
     hash = mix_u32(hash, program.mem_stride);
+    // The four-state mask planes are part of the program's observable
+    // behavior: a two-state and a four-state program with identical value
+    // images must not share a manifest hash.
+    hash = mix_u32(hash, u32::from(program.four_state));
 
     for sig in &program.signals {
         hash = mix_u32(hash, sig.width);
@@ -178,6 +182,10 @@ pub fn program_hash(program: &Program) -> u64 {
         hash = mix_u32(hash, seg.count);
         hash = mix_u32(hash, seg.width);
         hash = mix_u32(hash, seg.mask);
+    }
+    if program.four_state {
+        hash = mix_slice(hash, &program.sig_xz_init);
+        hash = mix_slice(hash, &program.mem_xz_init);
     }
     mix_slice(hash, &program.mem_init)
 }

@@ -36,6 +36,9 @@ pub const ST_FAULT: u32 = 1;
 pub const ST_SETTLE: u32 = 2;
 pub const ST_NBA_OVERFLOW: u32 = 3;
 pub const ST_DIVERGED: u32 = 4;
+/// `$finish`/`$stop` executed: the lane stops at the current cycle. Lanes with
+/// this status keep their final image and skip every later dispatch chunk.
+pub const ST_FINISH: u32 = 5;
 
 pub const DEFAULT_WORKGROUP: u32 = 64;
 
@@ -234,6 +237,11 @@ impl LaneOutcome {
         self.status == ST_OK
     }
 
+    /// The lane executed `$finish`/`$stop` and stopped at `cycles`.
+    pub fn is_finished(&self) -> bool {
+        self.status == ST_FINISH
+    }
+
     pub fn describe(&self) -> &'static str {
         match self.status {
             ST_OK => "ok",
@@ -241,6 +249,7 @@ impl LaneOutcome {
             ST_SETTLE => "combinational logic did not settle",
             ST_NBA_OVERFLOW => "nonblocking queue overflow",
             ST_DIVERGED => "instruction budget exhausted inside one block",
+            ST_FINISH => "finished ($finish/$stop executed)",
             _ => "unknown status",
         }
     }
@@ -729,49 +738,56 @@ pub fn run_batch_with_commands_and_workgroup(
                 },
                 count: None,
             };
+            // The Memory kernel binds one extra plane (the per-lane settle
+            // snapshot); wgpu rejects bind-group entries the shader never
+            // touches, so the layout is built per placement.
+            let mut bgl_entries: Vec<wgpu::BindGroupLayoutEntry> = vec![
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ];
+            bgl_entries.extend([
+                storage(1, true),
+                storage(2, true),
+                    storage(3, false),
+                    storage(4, false),
+                    storage(5, false),
+                    storage(6, false),
+                    storage(7, false),
+                    storage(8, true),
+                    storage(9, true),
+                    storage(10, true),
+                    storage(11, true),
+                    storage(12, true),
+                    storage(13, false),
+                    storage(14, true),
+                    storage(15, false),
+                    // Unknown-mask (X/Z) plane mirrors, Memory kernel only.
+                    // On the two-state path these bindings point at a
+                    // one-word zero dummy; no mask plane is allocated,
+                    // uploaded or read back.
+                    storage(16, false),
+                    storage(17, false),
+                    storage(18, false),
+                    storage(19, false),
+                    storage(20, false),
+                    storage(21, false),
+                ]);
+            if placement == Placement::Memory {
+                bgl_entries.push(storage(22, false));
+            }
             let bgl = g
                 .device
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("xezim-gpu-bgl"),
-                    entries: &[
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::COMPUTE,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Uniform,
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
-                        },
-                        storage(1, true),
-                        storage(2, true),
-                        storage(3, false),
-                        storage(4, false),
-                        storage(5, false),
-                        storage(6, false),
-                        storage(7, false),
-                        storage(8, true),
-                        storage(9, true),
-                        storage(10, true),
-                        storage(11, true),
-                        storage(12, true),
-                        storage(13, false),
-                        storage(14, true),
-                        storage(15, false),
-                        // Unknown-mask (X/Z) plane mirrors, Memory kernel only.
-                        // On the two-state path these bindings point at a
-                        // one-word zero dummy; no mask plane is allocated,
-                        // uploaded or read back.
-                        storage(16, false),
-                        storage(17, false),
-                        storage(18, false),
-                        storage(19, false),
-                        storage(20, false),
-                        // Per-lane previous LSB bitmap for clock/reset events.
-                        // Legacy programs bind a one-word dummy and never index it.
-                        storage(21, false),
-                    ],
+                    entries: &bgl_entries,
                 });
             let layout = g
                 .device
@@ -1098,15 +1114,25 @@ pub fn run_batch_with_commands_and_workgroup(
     } else {
         dummy_mask_buf.clone()
     };
+    // Per-lane settle snapshot plane (Memory kernel). One word per signal
+    // image word per lane; contents are written at the top of every settle
+    // pass, so zero initialization is fine.
+    let settle_buf = if placement == Placement::Memory {
+        g.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("xezim-settle-shadow"),
+            size: (lanes as u64 * sig_stride as u64 * 4).max(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    } else {
+        dummy_mask_buf.clone()
+    };
 
-    let bind_group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("xezim-gpu-bg"),
-        layout: &cached._bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: param_buf.as_entire_binding(),
-            },
+    let mut bind_group_entries: Vec<wgpu::BindGroupEntry> = vec![
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: param_buf.as_entire_binding(),
+        },
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: insn_buf.as_entire_binding(),
@@ -1191,7 +1217,17 @@ pub fn run_batch_with_commands_and_workgroup(
                 binding: 21,
                 resource: edge_buf.as_entire_binding(),
             },
-        ],
+        ];
+    if placement == Placement::Memory {
+        bind_group_entries.push(wgpu::BindGroupEntry {
+            binding: 22,
+            resource: settle_buf.as_entire_binding(),
+        });
+    }
+    let bind_group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("xezim-gpu-bg"),
+        layout: &cached._bgl,
+        entries: &bind_group_entries,
     });
     let upload_time = upload_start.elapsed();
     let dispatch_start = Instant::now();

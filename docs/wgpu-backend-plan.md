@@ -778,11 +778,18 @@ regression, and reproducible correctness/performance artifacts.
    33..=64-bit scalar wave adds two-word add/sub/compare/negate, wide
    constant-XOR/slice/equality and ordinary dynamic element-read lowering.
    Explicit time-zero active-region drainage then raises Ibex admission to
-   1326 of 1377 blocks (51 rejected) in the current worktree probe. The remaining
-   Ibex closure work is dominated by AST/interpreted fallbacks, two compressed
-   decoder outputs whose producers are still refused, comb packed-RAM access,
-   oversized constants, remaining dynamic-write/shape cases and host
-   MMIO/system-task semantics, not clock-domain admission. It still needs
+   1326 of 1377 blocks (51 rejected) in the current worktree probe. A constant-if
+   folding and display-only diagnostic slice then raised it to 1356 admitted /
+   39 rejected; the final closure slice (bulk/fanout/constant comb entries,
+   read-only comb packed RAM, host task/block omission, ElemBitStore, SExt,
+   WMul64, WRedXor and width-phi relaxations) reaches 1392 admitted / 0
+   rejected. `$finish`/`$stop` then lowered to a device stop request
+   (`Op::Finish`, lane status `ST_FINISH`, abort before NBA commit); only the
+   host UART/tracer text output remains unmodeled. The remaining Ibex closure work is
+   dominated by the non-two-state/unsupported-shape blocks (including two
+   compressed decoder outputs whose producers are still refused), comb
+   packed-RAM access, oversized constants, remaining dynamic-write/shape cases
+   and host MMIO/UART/system-task semantics, not clock-domain admission. It still needs
    commit/rebase verification and a post-change performance A/B before any claim
    of no two-state overhead.
 4. M4 is partially landed: per-placement cached pipeline objects and the

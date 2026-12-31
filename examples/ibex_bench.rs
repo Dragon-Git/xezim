@@ -1,0 +1,308 @@
+//! Ibex hello GPU performance probe: admission, device run to `$finish`,
+//! CPU/GPU final-state agreement, and batch throughput timings.
+//!
+//! Usage: cargo run --release --features gpu --example ibex_bench -- \
+//!   <ibex-xezim-files.f> <hello.vmem> [cpu_time_ns]
+#![cfg(feature = "gpu")]
+
+use std::path::Path;
+use std::time::Instant;
+
+use xezim::compiler::gpu::{driver, refcpu, Design};
+
+fn load_sources(
+    args_file: &Path,
+) -> (
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<(String, Option<String>)>,
+    Option<String>,
+) {
+    let root = Path::new(args_file)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| Path::new(".").to_path_buf());
+    let text = std::fs::read_to_string(args_file).expect("read args file");
+    let mut paths = Vec::new();
+    let mut sources = Vec::new();
+    let mut include_dirs = Vec::new();
+    let mut defines = Vec::new();
+    let mut lib_dirs = Vec::new();
+    let mut top = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let flag = parts.next().unwrap_or("");
+        let value = parts.next();
+        match flag {
+            "-s" => top = value.map(str::to_string),
+            "-I" | "-y" => {
+                let v = value.expect("option value");
+                let path = root.join(v).to_string_lossy().into_owned();
+                include_dirs.push(path.clone());
+                if flag == "-y" {
+                    lib_dirs.push(path);
+                }
+            }
+            "-D" => {
+                let v = value.expect("define value");
+                let (n, val) = match v.split_once('=') {
+                    Some((n, x)) => (n.to_string(), Some(x.to_string())),
+                    None => (v.to_string(), None),
+                };
+                defines.push((n, val));
+            }
+            _ if flag.starts_with("-D") && flag.len() > 2 => {
+                let v = &flag[2..];
+                let (n, val) = match v.split_once('=') {
+                    Some((n, x)) => (n.to_string(), Some(x.to_string())),
+                    None => (v.to_string(), None),
+                };
+                defines.push((n, val));
+            }
+            _ if !flag.starts_with('-') => {
+                let p = root.join(flag);
+                paths.push(p.to_string_lossy().into_owned());
+                sources.push(std::fs::read_to_string(&p).expect("read RTL source"));
+            }
+            other => panic!("unsupported args-file token: {other}"),
+        }
+    }
+    (paths, sources, include_dirs, lib_dirs, defines, top)
+}
+
+fn mean(v: &[f64]) -> f64 {
+    v.iter().sum::<f64>() / v.len().max(1) as f64
+}
+
+fn main() {
+    let args_file = std::env::args().nth(1).expect("args file");
+    let vmem = std::env::args().nth(2).expect("hello.vmem path");
+    let cpu_time_ns: u64 = std::env::args()
+        .nth(3)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(40000);
+
+    let (paths, sources, include_dirs, lib_dirs, defines, top) = load_sources(Path::new(&args_file));
+    xezim::set_library_cli(xezim::LibraryCli {
+        lib_files: Vec::new(),
+        lib_dirs, 
+        lib_exts: None,
+        primitive_verbose: false,
+        macro_carry: xezim::LibraryMacroCarry::None,
+    });
+    // -G force: SRAMInitFile is a Verilog string parameter, so keep literal quotes.
+    xezim_core::set_param_overrides(vec![xezim_core::ParamOverride {
+        module: None,
+        name: "SRAMInitFile".into(),
+        value: format!("\"{vmem}\""),
+        force: true,
+    }]);
+    let plusargs = ["+ibex_tracer_enable=0".to_string()];
+
+    // ---- admission ---------------------------------------------------------
+    let t0 = Instant::now();
+    let mut sim = xezim::simulate_multi(
+        &sources, 0, top.as_deref(), &include_dirs, &paths, None, false, None, None, &defines,
+        &plusargs, None, &[], 0, u64::MAX, None, &[], None, None, None, None, false,
+    )
+    .expect("time-0 elaboration");
+    let elab_time = t0.elapsed();
+    sim.prepare_gpu_time_zero();
+    let design = sim.gpu_design();
+    println!(
+        "admission: signals={} rejected={} admission_error={:?} (elaborate {} ms)",
+        design.names.len(),
+        design.rejected.len(),
+        design.admission_error(),
+        elab_time.as_millis()
+    );
+    assert!(
+        design.rejected.is_empty(),
+        "{}",
+        design.capability_report()
+    );
+    let program = &design.program;
+    println!(
+        "program: {} blocks ({} clocked), {} insns, sig_stride={}, mem_stride={}",
+        program.blocks.len(),
+        program.clocked_blocks().count(),
+        program.insns.len(),
+        program.sig_stride,
+        program.mem_stride
+    );
+
+    // init image: pack each signal's time-zero value into its image slot at
+    // `signals[i].offset`, filling `words` little-endian u32 chunks. The
+    // names-1:1 layout the test harness uses is only valid for all-narrow
+    // designs; Ibex has multi-word signals (sig_stride 8197 > 7042 names).
+    let mut init = vec![0u32; program.sig_stride as usize];
+    for (i, name) in design.names.iter().enumerate() {
+        let meta = &program.signals[i];
+        let v = sim
+            .get_signal_value(name)
+            .and_then(|v| v.to_u64())
+            .unwrap_or(0);
+        for w in 0..meta.words as usize {
+            let shift = 32 * w;
+            let word = if shift < 64 { (v >> shift) as u32 } else { 0 };
+            init[meta.offset as usize + w] = word;
+        }
+    }
+
+    // ---- device run to $finish --------------------------------------------
+    const RUN_CYCLES: u32 = 20000;
+    let mut run_stats: Vec<f64> = Vec::new();
+    let mut stop_cycles = 0u32;
+    let mut stop_status = 0u32;
+    if std::env::var_os("XEZIM_REF_ONLY").is_some() {
+        let n: u32 = std::env::var("XEZIM_REF_CYCLES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(RUN_CYCLES);
+        let ref_run = refcpu::run_lane(program, &init, n);
+        let o = ref_run.outcome.expect("outcome");
+        println!("refcpu {n} cycles: status={} fault_pc={}", o.status, o.fault_pc);
+        if o.status != refcpu::ST_OK {
+            for i in 6540..6560 {
+                println!("sig {i}: {}", design.names[i]);
+            }
+            let b = &program.blocks[684];
+            println!("block 684 start={} len={}", b.start, b.len);
+            for q in b.start..b.start + b.len.min(24) {
+                let ins = &program.insns[q as usize];
+                println!(
+                    "  {q}: op={:?} f={:?}",
+                    xezim::compiler::gpu::ir::Op::from_code(ins.op),
+                    ins.f
+                );
+            }
+            let base = 60 * 4;
+            println!("elem desc @60: {:?}", &program.elem_words[base..base + 4]);
+        }
+        return;
+    }
+    for rep in 0..3 {
+        let t = Instant::now();
+        let (batch, _info) = design
+            .run_batch_with(&[init.clone()], 1, RUN_CYCLES, 500, driver::Placement::Memory)
+            .expect("gpu batch");
+        let dt = t.elapsed();
+        let o = &batch.lanes[0];
+        stop_cycles = o.cycles;
+        stop_status = o.status;
+        run_stats.push(dt.as_secs_f64());
+        println!(
+            "gpu run #{rep}: status={} ({}) stop_cycle={} wall={:.3} s ({:.1} us/cycle)",
+            o.status,
+            o.describe(),
+            o.cycles,
+            dt.as_secs_f64(),
+            dt.as_secs_f64() * 1e6 / o.cycles.max(1) as f64
+        );
+    }
+
+    // ---- refcpu baseline ---------------------------------------------------
+    let t = Instant::now();
+    let ref_run = refcpu::run_lane(program, &init, RUN_CYCLES);
+    let ref_time = t.elapsed();
+    let ref_out = ref_run.outcome.expect("refcpu outcome");
+    println!(
+        "refcpu: status={} stop_cycle={} wall={:.3} s ({:.1} us/cycle)",
+        ref_out.status,
+        ref_out.cycles,
+        ref_time.as_secs_f64(),
+        ref_time.as_secs_f64() * 1e6 / ref_out.cycles.max(1) as f64
+    );
+    assert_eq!(stop_status, ref_out.status, "gpu/refcpu status disagree");
+    assert_eq!(stop_cycles, ref_out.cycles, "gpu/refcpu stop cycle disagree");
+
+    // ---- multi-lane throughput --------------------------------------------
+    for lanes in [8u32, 64] {
+        let t = Instant::now();
+        let (batch, _info) = design
+            .run_batch_with(
+                &[init.clone()],
+                lanes,
+                1000,
+                500,
+                driver::Placement::Memory,
+            )
+            .expect("gpu batch");
+        let dt = t.elapsed();
+        let lane_cycles = lanes as f64 * 1000.0;
+        println!(
+            "gpu throughput lanes={lanes} cycles=1000: wall={:.3} s -> {:.2} M lane-cycles/s (status lane0={})",
+            dt.as_secs_f64(),
+            lane_cycles / dt.as_secs_f64() / 1e6,
+            batch.lanes[0].status
+        );
+    }
+
+    // ---- CPU baseline ------------------------------------------------------
+    let cpu_dir = std::env::temp_dir().join("ibex-bench-cpu");
+    let _ = std::fs::create_dir_all(&cpu_dir);
+    std::env::set_current_dir(&cpu_dir).expect("chdir cpu scratch dir");
+    let t1 = Instant::now();
+    let sim_run = xezim::simulate_multi(
+        &sources, cpu_time_ns, top.as_deref(), &include_dirs, &paths, None, false, None, None,
+        &defines, &plusargs, None, &[], 0, u64::MAX, None, &[], None, None, None, None, false,
+    )
+    .expect("cpu simulation");
+    let cpu_total = t1.elapsed();
+    let cpu_run = cpu_total
+        .checked_sub(elab_time)
+        .unwrap_or(cpu_total);
+    println!(
+        "cpu: wall={:.3} s (total {:.3} s minus elaborate {:.3} s) sim_time={} ns",
+        cpu_run.as_secs_f64(),
+        cpu_total.as_secs_f64(),
+        elab_time.as_secs_f64(),
+        cpu_time_ns
+    );
+
+    // ---- final-state agreement ---------------------------------------------
+    let (batch, _info) = design
+        .run_batch_with(&[init], 1, RUN_CYCLES, 500, driver::Placement::Memory)
+        .expect("gpu batch");
+    let gpu_words = batch.lane_signals(0).to_vec();
+    let mut agree = 0usize;
+    let mut diffs: Vec<(String, u32, u32)> = Vec::new();
+    let mut skipped_x = 0usize;
+    for (i, name) in design.names.iter().enumerate() {
+        if name.contains("rvfi") || name.contains("tracer") {
+            continue;
+        }
+        let Some(c) = sim_run
+            .get_signal_value(name)
+            .and_then(|v| v.to_u64())
+        else {
+            skipped_x += 1;
+            continue;
+        };
+        let off = program.signals[i].offset as usize;
+        let g = gpu_words[off];
+        if (c as u32) == g {
+            agree += 1;
+        } else {
+            diffs.push((name.clone(), c as u32, g));
+        }
+    }
+    println!(
+        "final-state agreement: {} agree, {} differ, {} skipped (X/unreadable), gpu stop_cycle={} vs cpu finish at {} ns ({:.0} cycles at 2 ns/period)",
+        agree,
+        diffs.len(),
+        skipped_x,
+        stop_cycles,
+        cpu_time_ns.min(26072),
+        26072f64 / 2.0
+    );
+    for (n, c, g) in diffs.iter().take(10) {
+        println!("  diff {n}: cpu={c:#x} gpu={g:#x}");
+    }
+}

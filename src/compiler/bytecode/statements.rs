@@ -1800,6 +1800,22 @@ impl<'a> BytecodeCompiler<'a> {
                 if super::super::simulator::Simulator::cond_uses_pattern_match(condition) {
                     return false;
                 }
+                // §12.4: a condition that folds to a constant integer picks one
+                // arm at compile time. Generated RTL keeps generate-index
+                // guards (`if (i == 0) ... else ...`) in the AST after the
+                // index is substituted; the dead arm can contain shapes this
+                // path cannot lower (an out-of-range array row copy, for one),
+                // and emitting it would refuse or slow down a block for code
+                // that can never execute.
+                if let Some(truth) = self.fold_const_i64(condition) {
+                    return if truth != 0 {
+                        self.compile_stmt(then_stmt)
+                    } else if let Some(el) = else_stmt {
+                        self.compile_stmt(el)
+                    } else {
+                        true
+                    };
+                }
                 let saved_impure = std::mem::replace(
                     &mut self.impure_inline_ok,
                     Self::calls_evaluated_once(condition),
@@ -3801,6 +3817,115 @@ impl<'a> BytecodeCompiler<'a> {
             }
             _ => false,
         }
+    }
+
+    /// A statement that only emits simulator diagnostics (`$display`-class
+    /// tasks) and cannot change RTL state: not an assignment, not a call with
+    /// side effects, no file or simulation-control effect. The GPU batch path
+    /// drops such a statement (its host text output is outside the device
+    /// contract) while the CPU simulator still executes it unchanged.
+    /// `$fwrite`/`$fopen`/`$finish`/`$error`/`$fatal` are deliberately excluded:
+    /// they reach the host file/control/status surface and stay explicit
+    /// fallbacks.
+    pub(crate) fn stmt_is_pure_diagnostic(stmt: &Statement) -> bool {
+        let StatementKind::Expr(e) = &stmt.kind else {
+            return false;
+        };
+        let mut e = e;
+        while let ExprKind::Paren(inner) = &e.kind {
+            e = inner;
+        }
+        let ExprKind::SystemCall(call) = &e.kind else {
+            return false;
+        };
+        let (name, args) = (&call.name, &call.args);
+        let display_class = matches!(
+            name.as_str(),
+            "$display"
+                | "$displayb"
+                | "$displayh"
+                | "$displayo"
+                | "$write"
+                | "$writeb"
+                | "$writeh"
+                | "$writeo"
+                | "$strobe"
+                | "$strobeb"
+                | "$strobeh"
+                | "$strobeo"
+                | "$monitor"
+                | "$monitorb"
+                | "$monitorh"
+                | "$monitoro"
+                | "$info"
+                | "$warning"
+        );
+        display_class && !args.iter().any(Self::expr_has_write)
+    }
+
+    /// Host I/O / simulation-control system task statement (`$fwrite`,
+    /// `$fflush`, `$fclose`, `$finish`, `$stop`, ...). The GPU batch path has no
+    /// host file or control channel, so admission treats these like display
+    /// diagnostics and omits the statement; the RTL state updates in the same
+    /// block still lower. Other paths (CPU four-state/ two-state) keep them.
+    pub(crate) fn stmt_is_host_io_task(stmt: &Statement) -> bool {
+        let StatementKind::Expr(e) = &stmt.kind else {
+            return false;
+        };
+        let mut e = e;
+        while let ExprKind::Paren(inner) = &e.kind {
+            e = inner;
+        }
+        let ExprKind::SystemCall(call) = &e.kind else {
+            return false;
+        };
+        let (name, args) = (&call.name, &call.args);
+        let host_task = matches!(
+            name.as_str(),
+            "$fwrite"
+                | "$fwriteb"
+                | "$fwriteh"
+                | "$fwriteo"
+                | "$fdisplay"
+                | "$fdisplayb"
+                | "$fdisplayh"
+                | "$fdisplayo"
+                | "$fstrobe"
+                | "$fstrobeb"
+                | "$fstrobeh"
+                | "$fstrobeo"
+                | "$fmonitor"
+                | "$fmonitorb"
+                | "$fmonitorh"
+                | "$fmonitoro"
+                | "$fflush"
+                | "$fclose"
+                | "$finish"
+                | "$stop"
+        );
+        host_task && !args.iter().any(Self::expr_has_write)
+    }
+
+    /// `$finish` / `$stop`: simulation control. On the GPU admission path the
+    /// statement lowers to a device stop request (`TsInsn::Finish`) instead of
+    /// being dropped: the lane's status turns `ST_FINISH` and the batch run
+    /// stops that lane at the current cycle, before NBA commit (the same
+    /// abort point the four-state interpreter uses). CPU paths keep running
+    /// the statement itself through the interpreter.
+    /// Note: `$finish`/`$stop` also match [`Self::stmt_is_host_io_task`], so
+    /// every consumer must test this predicate *first*.
+    pub(crate) fn stmt_is_finish_task(stmt: &Statement) -> bool {
+        let StatementKind::Expr(e) = &stmt.kind else {
+            return false;
+        };
+        let mut e = e;
+        while let ExprKind::Paren(inner) = &e.kind {
+            e = inner;
+        }
+        let ExprKind::SystemCall(call) = &e.kind else {
+            return false;
+        };
+        matches!(call.name.as_str(), "$finish" | "$stop")
     }
 
     /// A `--code-coverage` marker statement (the compiler-side twin of the

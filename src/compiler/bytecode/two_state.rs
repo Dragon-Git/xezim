@@ -52,6 +52,17 @@ pub struct TsElemOp {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TsElemBitStore {
+    pub first: usize,
+    pub lo: i64,
+    pub hi: i64,
+    pub idx: u16,
+    pub bit: u16,
+    pub s: u16,
+    pub w: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TsNbaFromElem {
     pub dst: u32,
     pub first: usize,
@@ -590,6 +601,42 @@ pub enum TsInsn {
         s: u16,
         w: u16,
     },
+    /// Wide XOR reduction of every word of `s` into 1-bit `d`.
+    WRedXor {
+        d: u16,
+        s: u16,
+    },
+    /// In-place sign extension of a 33..=64-bit scalar register from
+    /// `from` bits to `to` bits (both in the wide 33..64 bank).
+    SExt {
+        r: u16,
+        from: u16,
+        to: u16,
+    },
+    /// The lane executed `$finish`/`$stop`: the device interpreter stops this
+    /// lane with `ST_FINISH` at the end of the current block (before NBA
+    /// commit). Emitted only on the GPU admission path; CPU paths keep the
+    /// interpreter fallback, so no CPU executor ever sees this instruction.
+    Finish,
+    /// Wide logical shifts of a 33..=64-bit register in the two-word bank:
+    /// `d = a << regs[b]` / `d = a >> regs[b]`, masked to `w` bits. The
+    /// narrow shift opcodes read the narrow register file, which a wide
+    /// source (`WLoadSig`) never populates.
+    WShl {
+        d: u16,
+        a: u16,
+        b: u16,
+        w: u16,
+    },
+    WShr {
+        d: u16,
+        a: u16,
+        b: u16,
+        w: u16,
+    },
+    /// One-bit dynamic store into an unpacked-array element:
+    /// `element[idx][bit] = value` (blocking). Element width `w` ≤ 32.
+    ElemBitStore(Box<TsElemBitStore>),
     /// regs[d] = (regs[s] == mask) — §11.4.9 reduction AND; `mask` is the
     /// source width, so "all ones" is an equality against it.
     RedAnd {
@@ -1282,11 +1329,19 @@ pub fn tsx_insn_ok(i: &TsInsn) -> bool {
         TsInsn::Fallback(..)
         | TsInsn::QualViolation(..)
         | TsInsn::QualCheck(..)
+            // The X executor stops on signed division: its `Value::div`
+            // semantics are four-state-only. Keep this list in lockstep with
+            // the executor's stop list, or a block passes `tsx_insn_ok` and
+            // then bails inside the X path.
+            | TsInsn::DivS { .. }
+            | TsInsn::ElemBitStore(..)
+            | TsInsn::Finish
             | TsInsn::WaitEdge { .. }
             | TsInsn::WaitDelayRaw { .. }
             | TsInsn::WaitDelayInt { .. }
             | TsInsn::WRedOr { .. }
             | TsInsn::WRedAnd { .. }
+            | TsInsn::WRedXor { .. }
             | TsInsn::WSel { .. }
             | TsInsn::WLoadSig { .. }
             | TsInsn::WConst { .. }
@@ -1296,6 +1351,8 @@ pub fn tsx_insn_ok(i: &TsInsn) -> bool {
             | TsInsn::WNot { .. }
             | TsInsn::WRange { .. }
             | TsInsn::WAShr { .. }
+            | TsInsn::WShl { .. }
+            | TsInsn::WShr { .. }
             | TsInsn::RangeFromW { .. }
             | TsInsn::BitFromW { .. }
             | TsInsn::WConcat { .. }
@@ -1459,6 +1516,7 @@ pub fn ts_read_masks(insns: &[TsInsn], widths: &[u32]) -> Option<(Vec<(u32, u64)
     let nbits = |mask: u64| 64 - mask.leading_zeros();
     for i in insns {
         match i {
+            TsInsn::SExt { .. } | TsInsn::ElemBitStore(..) | TsInsn::Finish => {}
             TsInsn::LoadSig { sig, .. }
             | TsInsn::LoadSigNot { sig, .. }
             | TsInsn::LoadSigLogAnd { sig, .. }
@@ -1639,6 +1697,7 @@ pub fn ts_read_masks(insns: &[TsInsn], widths: &[u32]) -> Option<(Vec<(u32, u64)
             | TsInsn::RangeSelW { .. }
             | TsInsn::WRedOr { .. }
             | TsInsn::WRedAnd { .. }
+            | TsInsn::WRedXor { .. }
             | TsInsn::RedAnd { .. }
             | TsInsn::WSel { .. }
             | TsInsn::WConst { .. }
@@ -1648,6 +1707,8 @@ pub fn ts_read_masks(insns: &[TsInsn], widths: &[u32]) -> Option<(Vec<(u32, u64)
             | TsInsn::WNot { .. }
             | TsInsn::WRange { .. }
             | TsInsn::WAShr { .. }
+            | TsInsn::WShl { .. }
+            | TsInsn::WShr { .. }
             | TsInsn::RangeFromW { .. }
             | TsInsn::BitFromW { .. }
             | TsInsn::WConcat { .. }
@@ -2673,6 +2734,15 @@ struct TsLoweringState<'a> {
 
     // ---- mutable block state prepared by `new`, consumed by `run` ----
     fuse: bool,
+    /// GPU admission: a block whose only effects were device-dropped
+    /// diagnostics lowers to an empty stream instead of failing "stores
+    /// nothing"; the extraction step drops the empty block.
+    allow_empty: bool,
+    /// GPU admission: internal X/Z literals are materialized from their
+    /// value-plane bits (0) instead of being tracked to an X-store, because
+    /// the device IR has no X-store opcode. CPU paths keep the strict four-state
+    /// behaviour; the device contract remains two-state on its inputs.
+    gpu_admission: bool,
     out: Vec<TsInsn>,
     rw: Vec<Option<u32>>,
     max_wide: u32,
@@ -2718,6 +2788,25 @@ pub fn lower_two_state_unfused(
     let mut state =
         TsLoweringState::new(cb, signal_widths, signal_signed, signal_real, array_first_id)?;
     state.fuse = false;
+    state.run()
+}
+
+/// GPU admission variant of [`lower_two_state_unfused`]: a block that performs
+/// no RTL store (for example a block whose only statement was a `$display`
+/// diagnostic the device path drops) lowers to an empty stream instead of
+/// being refused as "stores nothing". Extraction discards an empty stream.
+pub fn lower_two_state_unfused_allow_empty(
+    cb: &CompiledBlock,
+    signal_widths: &[u32],
+    signal_signed: &[bool],
+    signal_real: &[bool],
+    array_first_id: &HashMap<Arc<str>, (usize, i64, i64)>,
+) -> Option<TwoStateBlock> {
+    let mut state =
+        TsLoweringState::new(cb, signal_widths, signal_signed, signal_real, array_first_id)?;
+    state.fuse = false;
+    state.allow_empty = true;
+    state.gpu_admission = true;
     state.run()
 }
 
@@ -2809,6 +2898,8 @@ impl<'a> TsLoweringState<'a> {
         array_first_id,
         folded,
         fuse: true,
+        allow_empty: false,
+        gpu_admission: false,
         out,
         rw,
         max_wide,
@@ -2840,6 +2931,8 @@ impl<'a> TsLoweringState<'a> {
             array_first_id,
             ref folded,
             fuse,
+            allow_empty,
+            gpu_admission,
             ref mut out,
             ref mut rw,
             mut max_wide,
@@ -3579,11 +3672,41 @@ impl<'a> TsLoweringState<'a> {
             // With a back edge, the check after the walk also covers reads
             // a later definition reaches around the loop.
             let tc = tcount[cur_i];
-            if wconf_list
+            let bad: Vec<RegId> = wconf_list
                 .iter()
-                .any(|&r| tc != def_tc[r as usize] && BytecodeCompiler::insn_reads_reg(insn, r))
-            {
-                gate!("reg width phi");
+                .copied()
+                .filter(|&r| {
+                    tc != def_tc[r as usize] && BytecodeCompiler::insn_reads_reg(insn, r)
+                })
+                .collect();
+            if !bad.is_empty() {
+                // Not every reader of a width-merged temporary is ambiguous:
+                //   * a truthiness branch only asks "nonzero?";
+                //   * Move / MoveResize / RangeSelectConst mask their result
+                //     to the tracked destination or slice width;
+                //   * a truncating Resize masks to its target width;
+                //   * Select only reads its condition for truthiness; then/else
+                //     widths are checked separately by its own arm.
+                // Those forms cannot leak bits from another path's wider
+                // definition past the width this instruction commits. Other
+                // readers keep the strict gate.
+                let benign_reader = match insn {
+                    Insn::BranchIfFalse(..)
+                    | Insn::BranchUnlessZero(..)
+                    | Insn::Move(..)
+                    | Insn::MoveResize(..)
+                    | Insn::RangeSelectConst(..)
+                    | Insn::Concat(..) => true,
+                    Insn::Resize(r, w) => {
+                        bad.iter().all(|&b| b == *r)
+                            && *w <= rw[*r as usize].unwrap_or(0)
+                    }
+                    Insn::Select(s) => bad.iter().all(|&b| b == s.cond),
+                    _ => false,
+                };
+                if !benign_reader {
+                    gate!("reg width phi");
+                }
             }
         }
         if !xc_live.is_empty()
@@ -4420,8 +4543,7 @@ impl<'a> TsLoweringState<'a> {
                         sig: e32,
                     });
                 }
-                // `arr[i] = r` into an array of reals.
-                Insn::BlockingAssignArray(d) => {
+            Insn::BlockingAssignArray(d) => {
                     let (first, lo, hi) = match &*d.array {
                         ArrayOperand::Dense { first_id, lo, hi, .. } => (*first_id, *lo, *hi),
                         ArrayOperand::Named(name) => match array_first_id.get(name.as_str()) {
@@ -4634,6 +4756,23 @@ impl<'a> TsLoweringState<'a> {
                     }
                     gate!("real constant");
                 }
+                if gpu_admission && k.has_xz() && !k.is_real && !k.is_fill {
+                    // The device has no X-store opcode: freeze the known
+                    // value-plane bits of an internal X/Z literal as a clean
+                    // constant. (The lane contract still requires X-free
+                    // inputs; only internally generated literals take this
+                    // route.)
+                    if k.width == 0 || k.width > 64 {
+                        gate!("gpu x-const width");
+                    }
+                    let (vb, _) = k.raw_bits();
+                    let v = vb & ts_mask(k.width);
+                    def!(rw, *d, k.width);
+                    rc[*d as usize] = Some(v);
+                    sg[*d as usize] = k.is_signed;
+                    out.push(TsInsn::Const { d: *d as u16, v });
+                    continue;
+                }
                 if !back_branch
                     && k.has_xz()
                     && !k.is_signed
@@ -4721,7 +4860,10 @@ impl<'a> TsLoweringState<'a> {
                 if !sig_ok_slice(sig) || *idx >= signal_widths[sig] || *idx > u16::MAX as u32 {
                     gate!("bare bail at bytecode.rs:15197");
                 }
-                let narrow = signal_widths[sig] <= 64;
+                // The narrow ops read signal word 0 only, so they are valid
+                // for <=32-bit signals; a 33..64-bit signal can extract a bit
+                // >=32 and must take the wide (cross-word) path.
+                let narrow = signal_widths[sig] <= 32;
                 note_read(
                     sig,
                     *idx,
@@ -4781,7 +4923,9 @@ impl<'a> TsLoweringState<'a> {
                     });
                     continue;
                 }
-                let narrow = signal_widths[sig] <= 64;
+                // Same word-0 limitation as SigBit: a slice whose lo can
+                // reach word 1 (33..64-bit signals) must use the wide path.
+                let narrow = signal_widths[sig] <= 32;
                 note_read(
                     sig,
                     lo,
@@ -5312,17 +5456,27 @@ impl<'a> TsLoweringState<'a> {
                 def!(rw, *d, wa);
                 sg[*d as usize] = a_sg;
                 let (d, a, b) = (*d as u16, *a as u16, *b as u16);
-                out.push(if matches!(insn, Insn::Shl(..)) {
-                    TsInsn::Shl {
-                        d,
-                        a,
-                        b,
-                        w: wa,
-                        mask: ts_mask(wa),
-                    }
+                if wa > 32 {
+                    // The source lives in the wide bank; the narrow shift
+                    // opcodes read the narrow register file.
+                    out.push(if matches!(insn, Insn::Shl(..)) {
+                        TsInsn::WShl { d, a, b, w: wa as u16 }
+                    } else {
+                        TsInsn::WShr { d, a, b, w: wa as u16 }
+                    });
                 } else {
-                    TsInsn::Shr { d, a, b, w: wa }
-                });
+                    out.push(if matches!(insn, Insn::Shl(..)) {
+                        TsInsn::Shl {
+                            d,
+                            a,
+                            b,
+                            w: wa,
+                            mask: ts_mask(wa),
+                        }
+                    } else {
+                        TsInsn::Shr { d, a, b, w: wa }
+                    });
+                }
             }
             // §11.4.10 arithmetic shift-right: preserves the SIGN bit, filling
             // the vacated high bits with it. The bytecode emits `AShr` only in
@@ -5705,6 +5859,15 @@ impl<'a> TsLoweringState<'a> {
                 // the pattern does.
                 let v = match clean_const(k) {
                     Some(v) => v,
+                    None if k.is_fill && !k.has_xz() => {
+                        // Unbased fill literal in a constant-operand
+                        // expression: `'0` is zero; `'1` takes the
+                        // operation width (the wider of the register and the
+                        // literal's context).
+                        let (raw, _) = k.raw_bits();
+                        let cw = w.max(k.width).max(1);
+                        if raw & 1 != 0 { ts_mask(cw) } else { 0 }
+                    }
                     None if k.is_signed
                         && !k.is_real
                         && !k.is_fill
@@ -5860,6 +6023,46 @@ impl<'a> TsLoweringState<'a> {
                 });
             }
             Insn::Resize(r, w) => {
+                if let Some(bit) = wfill[*r as usize] {
+                    // An unbased fill literal (`'0` / `'1`) has no width of
+                    // its own until context fixes one. `Resize` is that
+                    // context for the expressions here (`cond ? x : '0`,
+                    // constant initialisers): materialize the constant at
+                    // the requested width instead of leaving a width-less
+                    // fill register for later consumers.
+                    if *w == 0 {
+                        gate!("fill resize width");
+                    }
+                    wfill[*r as usize] = None;
+                    def_tc[*r as usize] = tcount[cur_i];
+                    rw[*r as usize] = Some(*w);
+                    if *w <= 64 {
+                        let v = if bit != 0 { ts_mask(*w) } else { 0 };
+                        out.push(TsInsn::Const { d: *r as u16, v });
+                        rc[*r as usize] = Some(v);
+                        rneg[*r as usize] = None;
+                    } else {
+                        if *w > 512 {
+                            gate!("fill resize >512b");
+                        }
+                        let words = (*w as usize).div_ceil(64);
+                        let mut wv = vec![if bit != 0 { u64::MAX } else { 0 }; words];
+                        if bit != 0 {
+                            let tail = *w as usize - (words - 1) * 64;
+                            if tail < 64 {
+                                wv[words - 1] = (1u64 << tail) - 1;
+                            }
+                        }
+                        max_wide = max_wide.max(*w);
+                        out.push(TsInsn::WConst {
+                            d: *r as u16,
+                            v: wv.into_boxed_slice(),
+                        });
+                        rc[*r as usize] = None;
+                        rneg[*r as usize] = None;
+                    }
+                    continue;
+                }
                 if xcw_resize {
                     // Width only, as below: not a new value of another width.
                     rw[*r as usize] = Some(*w);
@@ -5887,6 +6090,21 @@ impl<'a> TsLoweringState<'a> {
                         rw[*r as usize] = Some(*w);
                         def_tc[*r as usize] = tcount[cur_i];
                         rneg[*r as usize] = Some(ext);
+                        continue;
+                    }
+                    if cur > 0 && *w > 32 && *w <= 64 {
+                        // 33..=64-bit scalars live in the two-word bank on the
+                        // device; sign-extending one to a wider <=64-bit width
+                        // is a small in-place mask extension.
+                        def_tc[*r as usize] = tcount[cur_i];
+                        out.push(TsInsn::SExt {
+                            r: *r as u16,
+                            from: cur as u16,
+                            to: *w as u16,
+                        });
+                        rw[*r as usize] = Some(*w);
+                        rc[*r as usize] = None;
+                        rneg[*r as usize] = None;
                         continue;
                     }
                     gate!("signed widening (resize)");
@@ -5918,7 +6136,7 @@ impl<'a> TsLoweringState<'a> {
                     rc[*r as usize] = None;
                     continue;
                 }
-                if *w < cur {
+                if *w <= cur {
                     out.push(TsInsn::Mask {
                         d: *r as u16,
                         mask: ts_mask(*w),
@@ -6088,7 +6306,10 @@ impl<'a> TsLoweringState<'a> {
                 // control reduction on the store path).
                 let sw = rw[*src as usize]?;
                 def!(rw, *d, 1);
-                out.push(if sw > 64 {
+                // 33..64-bit sources live in the wide bank (LoadSig emits
+                // WLoadSig for them); the narrow reduction reads the narrow
+                // register file and would test garbage. Split at 32.
+                out.push(if sw > 32 {
                     TsInsn::WRedOr {
                         d: *d as u16,
                         s: *src as u16,
@@ -6103,7 +6324,7 @@ impl<'a> TsLoweringState<'a> {
             Insn::ReduceAnd(d, src) => {
                 let sw = rw[*src as usize]?;
                 def!(rw, *d, 1);
-                out.push(if sw > 64 {
+                out.push(if sw > 32 {
                     TsInsn::WRedAnd {
                         d: *d as u16,
                         s: *src as u16,
@@ -6118,12 +6339,18 @@ impl<'a> TsLoweringState<'a> {
                 });
             }
             Insn::ReduceXor(d, src) => {
-                let sw = narrow_reg!(rw, *src, "wide operand (redxor)");
-                let _ = sw;
+                let sw = rw[*src as usize]?;
                 def!(rw, *d, 1);
-                out.push(TsInsn::RedXor {
-                    d: *d as u16,
-                    s: *src as u16,
+                out.push(if sw > 32 {
+                    TsInsn::WRedXor {
+                        d: *d as u16,
+                        s: *src as u16,
+                    }
+                } else {
+                    TsInsn::RedXor {
+                        d: *d as u16,
+                        s: *src as u16,
+                    }
                 });
             }
             Insn::Mod(d, a, b) => {
@@ -6686,7 +6913,10 @@ impl<'a> TsLoweringState<'a> {
                     });
                     continue;
                 }
-                let wide_dest = signal_widths[sig] > 64;
+                // A destination wider than 32 bits spans two signal words:
+                // the narrow RangeStore commits word 0 only, so hi/lo slices
+                // into word 1 need the wide path (split at 32, not 64).
+                let wide_dest = signal_widths[sig] > 32;
                 if let Some((v, x)) = xc[*r as usize] {
                     let (low, high) = if hi >= lo { (*lo, *hi) } else { (*hi, *lo) };
                     if high - low + 1 > 64 {
@@ -6743,6 +6973,13 @@ impl<'a> TsLoweringState<'a> {
                 if high >= signal_widths[sig] {
                     gate!("range top past dest");
                 }
+                if wide_dest && w > 32 {
+                    // The wide-destination path splices from a NARROW source
+                    // register (<=32-bit window). A 33..64-bit source would
+                    // need the wide-bank variants, which this lowering does
+                    // not emit yet.
+                    gate!("wide-source range store");
+                }
                 side_effects = true;
                 stored.push(sig as u32);
                 out.push(if wide_dest {
@@ -6793,9 +7030,12 @@ impl<'a> TsLoweringState<'a> {
                 };
                 let (low, high) = if hi >= lo { (*lo, *hi) } else { (*hi, *lo) };
                 let w = high - low + 1;
-                if signal_widths[sig] > 64 {
-                    // Wide destination: a ≤64-bit window spliced into the
-                    // pending value (the id_dp pipeline registers on c906).
+                if signal_widths[sig] > 32 {
+                    // Destination wider than 32 bits spans two words: a
+                    // ≤64-bit window splices into the pending value's words
+                    // (the id_dp pipeline registers on c906). The narrow NBA
+                    // entry commits word 0 only — its padded word-1 mask is
+                    // zero — so a slice reaching word 1 must take this path.
                     if cw > 64 && cw <= 512 && w == cw && high < signal_widths[sig] {
                         side_effects = true;
                         out.push(TsInsn::WRangeStoreNba {
@@ -6811,6 +7051,9 @@ impl<'a> TsLoweringState<'a> {
                     }
                     if cw < w && mn!(*r) {
                         gate!("signed widening (nba range store)");
+                    }
+                    if w > 32 {
+                        gate!("wide-source nba range store");
                     }
                     side_effects = true;
                     out.push(TsInsn::RangeStoreNbaW {
@@ -7010,6 +7253,22 @@ impl<'a> TsLoweringState<'a> {
                     width: w,
                 } = &**d;
                 let (first, lo, hi, ew, elem_signed) = array_info(array)?;
+                if let Some(bit) = wfill[*val_reg as usize] {
+                    // `'0`/`'1` fill assigned into an array element takes the
+                    // element width: materialize it in the value register.
+                    if *w == 0 || *w > 64 {
+                        gate!("fill array store width");
+                    }
+                    let v = if bit != 0 { ts_mask(*w) } else { 0 };
+                    wfill[*val_reg as usize] = None;
+                    rw[*val_reg as usize] = Some(*w);
+                    rc[*val_reg as usize] = Some(v);
+                    def_tc[*val_reg as usize] = tcount[cur_i];
+                    out.push(TsInsn::Const {
+                        d: *val_reg as u16,
+                        v,
+                    });
+                }
                 let vw = rw[*val_reg as usize]?;
                 if ew != *w {
                     gate!("bare bail at bytecode.rs:16339");
@@ -7085,6 +7344,39 @@ impl<'a> TsLoweringState<'a> {
                     })));
                 }
             }
+            Insn::BlockingAssignArrayRange(d) => {
+            let Some((first, lo, hi, ew, elem_signed)) = array_info(&d.array) else {
+                gate!("array bit store array info");
+            };
+            if d.hi_reg != d.lo_reg {
+                gate!("array bit-range store width");
+            }
+            if ew == 0 || ew > 32 || elem_signed {
+                gate!("array bit store width");
+            }
+            let Some(vw) = rw[d.value_reg as usize] else {
+                gate!("array bit store value width unknown");
+            };
+            if rw[d.index_reg as usize].is_none() {
+                gate!("array bit store index width unknown");
+            }
+            if rw[d.hi_reg as usize].is_none() {
+                gate!("array bit store bit width unknown");
+            }
+            if vw > 32 {
+                gate!("array bit store value width");
+            }
+            side_effects = true;
+            out.push(TsInsn::ElemBitStore(Box::new(TsElemBitStore {
+                first,
+                lo,
+                hi,
+                idx: d.index_reg as u16,
+                bit: d.hi_reg as u16,
+                s: d.value_reg as u16,
+                w: ew,
+            })));
+        }
             Insn::BlockingAssignArray(d) => {
                 let BlockingAssignArrayData {
                     array,
@@ -7093,6 +7385,20 @@ impl<'a> TsLoweringState<'a> {
                     width: w,
                 } = &**d;
                 let (first, lo, hi, ew, elem_signed) = array_info(array)?;
+                if let Some(bit) = wfill[*val_reg as usize] {
+                    if *w == 0 || *w > 64 {
+                        gate!("fill array store width");
+                    }
+                    let v = if bit != 0 { ts_mask(*w) } else { 0 };
+                    wfill[*val_reg as usize] = None;
+                    rw[*val_reg as usize] = Some(*w);
+                    rc[*val_reg as usize] = Some(v);
+                    def_tc[*val_reg as usize] = tcount[cur_i];
+                    out.push(TsInsn::Const {
+                        d: *val_reg as u16,
+                        v,
+                    });
+                }
                 let vw = rw[*val_reg as usize]?;
                 if ew != *w {
                     gate!("bare bail at bytecode.rs:16376");
@@ -7370,6 +7676,26 @@ impl<'a> TsLoweringState<'a> {
                         count: n as u8,
                     }
                 });
+            }
+            Insn::StmtFallback(payload)
+                if gpu_admission
+                    && payload.2.is_empty()
+                    && (BytecodeCompiler::stmt_is_pure_diagnostic(&payload.0)
+                        || BytecodeCompiler::stmt_is_host_io_task(&payload.0)
+                        || BytecodeCompiler::stmt_is_finish_task(&payload.0)) =>
+            {
+                // `$finish`/`$stop` becomes a device stop request (tested
+                // first: it also matches the host-io predicate).
+                if BytecodeCompiler::stmt_is_finish_task(&payload.0) {
+                    side_effects = true;
+                    out.push(TsInsn::Finish);
+                    continue;
+                }
+                // `$display`-class output reaches the host text stream only;
+                // it writes no RTL state. The two-state lowering drops it so
+                // device kernels (which have no host output channel) can
+                // admit the block; the CPU four-state interpreter keeps
+                // running the statement unchanged.
             }
             Insn::StmtFallback(payload) => {
                 // Run by the interpreter in place; its reads and writes go
@@ -7660,6 +7986,7 @@ impl<'a> TsLoweringState<'a> {
                 | TsInsn::WElemStore { .. }
                 | TsInsn::WElemStoreNba { .. }
                 | TsInsn::ElemStoreNbaFromSig { .. }
+                | TsInsn::ElemBitStore(..)
                 | TsInsn::NbaFromElem { .. }
                 | TsInsn::WNbaFromElem { .. }
                 | TsInsn::WStore { .. }
@@ -7669,7 +7996,8 @@ impl<'a> TsLoweringState<'a> {
                 | TsInsn::FElemStore(..)
                 | TsInsn::DelayNba(..)
         )
-    }) {
+    }) && !allow_empty
+    {
         gate!("bare bail at bytecode.rs:16633");
     }
     // 512-bit wide class, on by default (XEZIM_TS_WIDE512=0 disables). It
@@ -7692,6 +8020,7 @@ impl<'a> TsLoweringState<'a> {
                 | TsInsn::WRangeStoreNba { .. }
                 | TsInsn::WRedOr { .. }
                 | TsInsn::WRedAnd { .. }
+            | TsInsn::WRedXor { .. }
                 | TsInsn::WConst { .. }
                 | TsInsn::WXor { .. }
                 | TsInsn::WAnd { .. }
@@ -7703,6 +8032,8 @@ impl<'a> TsLoweringState<'a> {
                 | TsInsn::WNot { .. }
                 | TsInsn::WRange { .. }
                 | TsInsn::WAShr { .. }
+            | TsInsn::WShl { .. }
+            | TsInsn::WShr { .. }
                 | TsInsn::RangeFromW { .. }
                 | TsInsn::BitFromW { .. }
                 | TsInsn::WConcat { .. }
@@ -7791,6 +8122,11 @@ impl<'a> TsLoweringState<'a> {
             | TsInsn::FElemStore(op) => {
                 if op.hi >= op.lo {
                     writes_span.push((op.first, (op.hi - op.lo + 1) as u32));
+                }
+            }
+            TsInsn::ElemBitStore(b) => {
+                if b.hi >= b.lo {
+                    writes_span.push((b.first, (b.hi - b.lo + 1) as u32));
                 }
             }
             _ => {}

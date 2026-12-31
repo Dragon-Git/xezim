@@ -1,5 +1,6 @@
 //! Simulator two state.
 
+use crate::compiler::bytecode::TsElemBitStore;
 use super::*;
 #[allow(unused_imports)]
 use crate::{log_eprintln as eprintln, log_println as println};
@@ -3047,6 +3048,19 @@ impl Simulator {
                 TsInsn::RedXor { d, s } => {
                     regs[*d as usize] = (regs[*s as usize].count_ones() & 1) as u64;
                 }
+                TsInsn::SExt { r, from, to } => {
+                    let mask_to = if *to >= 64 { u64::MAX } else { (1u64 << *to) - 1 };
+                    let x = regs[*r as usize];
+                    let sign = (x >> (*from - 1)) & 1;
+                    let ext = if sign != 0 { !((1u64 << *from) - 1) } else { 0 };
+                    regs[*r as usize] = (x | ext) & mask_to;
+                }
+                // `Finish` is emitted only by the GPU admission lowering and
+                // executed on the device/refcpu; CPU-run streams never carry it.
+                TsInsn::Finish => {}
+                // Wide shifts only occur in GPU-admission streams; the CPU
+                // executors never see them.
+                TsInsn::WShl { .. } | TsInsn::WShr { .. } => {}
                 TsInsn::DivS { d, a, b, sa, sb, rem, mask } => {
                     match super::bytecode::ts_divs(regs[*a as usize], regs[*b as usize], *sa, *sb, *rem, *mask) {
                         Some(v) => regs[*d as usize] = v,
@@ -3160,6 +3174,11 @@ impl Simulator {
                         all &= x[i] == u64::MAX;
                     }
                     regs[*d as usize] = all as u64;
+                }
+                TsInsn::WRedXor { d, s } => {
+                    let x = wregs[*s as usize];
+                    regs[*d as usize] =
+                        x.iter().fold(0u64, |a, &w| a ^ (w.count_ones() as u64 & 1));
                 }
                 TsInsn::BitStoreDyn { sig, i, s, w } => {
                     // §11.5.1: an out-of-range dynamic bit-select target
@@ -3452,6 +3471,29 @@ impl Simulator {
                         }
                         let v = regs[op.s as usize] & op.mask;
                         self.ts_store(eid, v, op.mask);
+                    }
+                }
+                TsInsn::ElemBitStore(b) => {
+                    let TsElemBitStore { first, lo, hi, idx, bit, s, w } = &**b;
+                    let i = regs[*idx as usize] as i64;
+                    if i >= *lo && i <= *hi {
+                        let eid = *first + (i - *lo) as usize;
+                        let b = regs[*bit as usize] as i64;
+                        if b >= 0 && (b as u32) < *w {
+                            let (ov, ox) = if is_packed_id(eid) {
+                                let (v, x, _) = self.packed.raw(eid);
+                                (v, x)
+                            } else {
+                                self.signal_table[eid].raw_bits_fast()
+                            };
+                            if ox != 0 {
+                                bail!();
+                            }
+                            let wm = if *w >= 64 { u64::MAX } else { (1u64 << *w) - 1 };
+                            let m = 1u64 << b;
+                            let nv = if (regs[*s as usize] & 1) != 0 { ov | m } else { ov & !m };
+                            self.ts_store(eid, nv & wm, wm);
+                        }
                     }
                 }
                 TsInsn::NbaFromElem(op) => {
@@ -4179,6 +4221,14 @@ impl Simulator {
                     TsInsn::RedXor { d, s } => {
                         r!(*d) = (r!(*s).count_ones() & 1) as u64;
                     }
+                    TsInsn::SExt { r, from, to } => {
+                        let mask_to = if *to >= 64 { u64::MAX } else { (1u64 << *to) - 1 };
+                        let x = r!(*r);
+                        let sign = (x >> (*from - 1)) & 1;
+                        let ext = if sign != 0 { !((1u64 << *from) - 1) } else { 0 };
+                        r!(*r) = (x | ext) & mask_to;
+                    }
+                    TsInsn::Finish => {}
                     TsInsn::DivS { d, a, b, sa, sb, rem, mask } => {
                         match super::bytecode::ts_divs(r!(*a), r!(*b), *sa, *sb, *rem, *mask) {
                             Some(v) => r!(*d) = v,
@@ -4271,7 +4321,7 @@ impl Simulator {
                         let (v, x) = self.signal_table[*sig as usize].raw_bits_fast();
                         self.ts_save_list.push((*sig, v, x));
                     }
-                    TsInsn::WRedOr { .. } | TsInsn::WRedAnd { .. } => {
+                    TsInsn::WRedOr { .. } | TsInsn::WRedAnd { .. } | TsInsn::WRedXor { .. } => {
                         unreachable!("wide insn outside the wide executor")
                     }
                     TsInsn::BitStoreDyn { sig, i, s, w } => {
@@ -4446,6 +4496,29 @@ impl Simulator {
                             self.ts_store(eid, v, op.mask);
                         }
                     }
+                    TsInsn::ElemBitStore(b) => {
+                    let TsElemBitStore { first, lo, hi, idx, bit, s, w } = &**b;
+                        let i = r!(*idx) as i64;
+                        if i >= *lo && i <= *hi {
+                            let eid = *first + (i - *lo) as usize;
+                            let b = r!(*bit) as i64;
+                            if b >= 0 && (b as u32) < *w {
+                                let (ov, ox) = if is_packed_id(eid) {
+                                    let (v, x, _) = self.packed.raw(eid);
+                                    (v, x)
+                                } else {
+                                    self.signal_table[eid].raw_bits_fast()
+                                };
+                                if ox != 0 {
+                                    return false;
+                                }
+                                let wm = if *w >= 64 { u64::MAX } else { (1u64 << *w) - 1 };
+                                let m = 1u64 << b;
+                                let nv = if (r!(*s) & 1) != 0 { ov | m } else { ov & !m };
+                                self.ts_store(eid, nv & wm, wm);
+                            }
+                        }
+                    }
                     TsInsn::NbaFromElem(op) => {
                         let (iv, ix) = self.signal_table[op.idx_sig as usize].raw_bits_fast();
                         if ix != 0 {
@@ -4599,6 +4672,8 @@ impl Simulator {
                     | TsInsn::WNot { .. }
                     | TsInsn::WRange { .. }
                     | TsInsn::WAShr { .. }
+                    | TsInsn::WShl { .. }
+                    | TsInsn::WShr { .. }
                     | TsInsn::RangeFromW { .. }
                     | TsInsn::BitFromW { .. }
                     | TsInsn::WConcat { .. }
@@ -6119,6 +6194,15 @@ impl Simulator {
                     TsInsn::RedXor { d, s } => {
                         (*rp.add(*d as usize)) = ((*rp.add(*s as usize)).count_ones() & 1) as u64;
                     }
+                    TsInsn::SExt { r, from, to } => {
+                        let mask_to = if *to >= 64 { u64::MAX } else { (1u64 << *to) - 1 };
+                        let x = *rp.add(*r as usize);
+                        let sign = (x >> (*from - 1)) & 1;
+                        let ext = if sign != 0 { !((1u64 << *from) - 1) } else { 0 };
+                        *rp.add(*r as usize) =
+                            (x | ext) & mask_to;
+                    }
+                    TsInsn::Finish => {}
                     TsInsn::DivS { d, a, b, sa, sb, rem, mask } => {
                         match super::bytecode::ts_divs(
                             *rp.add(*a as usize),
@@ -6231,7 +6315,7 @@ impl Simulator {
                         let (v, x) = self.signal_table[*sig as usize].raw_bits_fast();
                         self.ts_save_list.push((*sig, v, x));
                     }
-                    TsInsn::WRedOr { .. } | TsInsn::WRedAnd { .. } => {
+                    TsInsn::WRedOr { .. } | TsInsn::WRedAnd { .. } | TsInsn::WRedXor { .. } => {
                         unreachable!("wide insn outside the wide executor")
                     }
                     TsInsn::BitStoreDyn { sig, i, s, w } => {
@@ -6480,6 +6564,29 @@ impl Simulator {
                             self.ts_store(eid, v, op.mask);
                         }
                     }
+                    TsInsn::ElemBitStore(b) => {
+                    let TsElemBitStore { first, lo, hi, idx, bit, s, w } = &**b;
+                        let i = (*rp.add(*idx as usize)) as i64;
+                        if i >= *lo && i <= *hi {
+                            let eid = *first + (i - *lo) as usize;
+                            let b = (*rp.add(*bit as usize)) as i64;
+                            if b >= 0 && (b as u32) < *w {
+                                let (ov, ox) = if is_packed_id(eid) {
+                                    let (v, x, _) = self.packed.raw(eid);
+                                    (v, x)
+                                } else {
+                                    self.signal_table[eid].raw_bits_fast()
+                                };
+                                if ox != 0 {
+                                    return false;
+                                }
+                                let wm = if *w >= 64 { u64::MAX } else { (1u64 << *w) - 1 };
+                                let m = 1u64 << b;
+                                let nv = if (*rp.add(*s as usize) & 1) != 0 { ov | m } else { ov & !m };
+                                self.ts_store(eid, nv & wm, wm);
+                            }
+                        }
+                    }
                     TsInsn::NbaFromElem(op) => {
                         let (iv, ix) = self.signal_table[op.idx_sig as usize].raw_bits_fast();
                         if ix != 0 {
@@ -6665,6 +6772,8 @@ impl Simulator {
                     | TsInsn::WNot { .. }
                     | TsInsn::WRange { .. }
                     | TsInsn::WAShr { .. }
+                    | TsInsn::WShl { .. }
+                    | TsInsn::WShr { .. }
                     | TsInsn::RangeFromW { .. }
                     | TsInsn::BitFromW { .. }
                     | TsInsn::WConcat { .. }

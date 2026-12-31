@@ -3284,7 +3284,35 @@ impl<'a> BytecodeCompiler<'a> {
                     None
                 }
                 "$bits" => {
-                    let w = args.first().and_then(|a| self.static_bits(a));
+                    let w = args.first().and_then(|a| {
+                        self.static_bits(a).or_else(|| {
+                            // A wildcard-imported package typedef may be
+                            // written unqualified; cast_widths carries the
+                            // leaf name alias, so resolve it even when the
+                            // identifier carries a root tag.
+                            let mut a = a;
+                            while let ExprKind::Paren(inner) = &a.kind {
+                                a = inner;
+                            }
+                            let ExprKind::Ident(h) = &a.kind else {
+                                return None;
+                            };
+                            if h.path.len() != 1 || !h.path[0].selects.is_empty() {
+                                return None;
+                            }
+                            let nm = &h.path[0].name.name;
+                            let widths = self.cast_widths?;
+                            widths
+                                .get(nm.as_str())
+                                .or_else(|| {
+                                    widths
+                                        .iter()
+                                        .find(|(k, _)| k.rsplit("::").next() == Some(nm.as_str()))
+                                        .map(|(_, v)| v)
+                                })
+                                .map(|&(w, _)| w)
+                        })
+                    });
                     if let Some(w) = w {
                         // §20.6.2: `$bits` returns an `integer` — signed,
                         // so `$bits(a) - 200` is negative, not 2**32 - 72.

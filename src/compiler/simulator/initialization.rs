@@ -5619,6 +5619,24 @@ impl Simulator {
                 }
                 m.entry(name.clone()).or_insert((w.max(1), false));
             }
+            // A package typedef brought in by a wildcard import is written
+            // unqualified at its use site (`$bits(ibex_mubi_t)`), while the
+            // typedef table stores it under its package scope. Expose the
+            // leaf name when it is unambiguous and no local typedef hides it.
+            let mut leaves: HashMap<String, Option<(u32, bool)>> = HashMap::default();
+            for (name, val) in m.iter() {
+                if let Some((_, leaf)) = name.rsplit_once("::") {
+                    leaves
+                        .entry(leaf.to_string())
+                        .and_modify(|e| *e = None)
+                        .or_insert(Some(*val));
+                }
+            }
+            for (leaf, val) in leaves {
+                if let Some(val) = val {
+                    m.entry(leaf).or_insert(val);
+                }
+            }
             m
         };
         let packed_named_signed_props: HashMap<String, usize> = module
