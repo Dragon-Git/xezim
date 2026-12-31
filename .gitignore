@@ -81,3 +81,4 @@ target-*/
 # Local quick-iteration harness (never published -- stays on disk, untracked)
 /scripts/quick_test.sh
 /scripts/rerun-failings.sh
+string_member_pad_neighbours.txt
