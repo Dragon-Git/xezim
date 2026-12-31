@@ -153,6 +153,12 @@ pub fn program_hash(program: &Program) -> u64 {
     // behavior: a two-state and a four-state program with identical value
     // images must not share a manifest hash.
     hash = mix_u32(hash, u32::from(program.four_state));
+    // The settle execution order is part of the schedule contract: two
+    // programs with identical instruction streams but different layerings
+    // must not share a manifest hash.
+    hash = mix_u32(hash, program.settle_order.len() as u32);
+    hash = mix_u32(hash, u32::from(program.has_comb_cycle));
+    hash = mix_slice(hash, &program.settle_order);
 
     for sig in &program.signals {
         hash = mix_u32(hash, sig.width);

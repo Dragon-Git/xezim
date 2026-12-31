@@ -82,3 +82,4 @@ target-*/
 /scripts/quick_test.sh
 /scripts/rerun-failings.sh
 string_member_pad_neighbours.txt
+ibex_simple_system.log

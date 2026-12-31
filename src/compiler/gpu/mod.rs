@@ -18,6 +18,7 @@
 
 pub mod commands;
 pub mod ir;
+pub mod layer;
 pub mod lower;
 pub mod manifest;
 pub mod refcpu;

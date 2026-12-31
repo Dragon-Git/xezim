@@ -81,8 +81,21 @@ fn mean(v: &[f64]) -> f64 {
 }
 
 fn main() {
-    let args_file = std::env::args().nth(1).expect("args file");
-    let vmem = std::env::args().nth(2).expect("hello.vmem path");
+    // Resolve the CLI paths against the original working directory first: the
+    // CPU baseline below chdirs into its scratch dir, and `load_sources` joins
+    // the args-file parent onto every `-I`/source path it parses, so a
+    // relative args path would silently break the include search after chdir.
+    let cwd = std::env::current_dir().expect("cwd");
+    let abs = |p: String| {
+        let path = std::path::PathBuf::from(&p);
+        if path.is_absolute() {
+            path.to_string_lossy().into_owned()
+        } else {
+            cwd.join(path).to_string_lossy().into_owned()
+        }
+    };
+    let args_file = abs(std::env::args().nth(1).expect("args file"));
+    let vmem = abs(std::env::args().nth(2).expect("hello.vmem path"));
     let cpu_time_ns: u64 = std::env::args()
         .nth(3)
         .and_then(|s| s.parse().ok())

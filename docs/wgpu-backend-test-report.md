@@ -627,6 +627,80 @@ gpu backend: 1392 blocks admitted (28 clocked, 1364 comb), 17486 instructions,
 0 block(s) rejected
 ```
 
+### 2.4.5 Settle topological layering (S1–S3)
+
+`layer.rs` extracts per-block signal-plane read/write sets from the two-state
+op stream (exhaustive op match — an unclassified plane-touching opcode panics
+at build time; a missed classification can only cost performance, the
+snapshot fallback repairs the plane), builds the writer→reader graph, layers
+it (Kahn), aligns multi-writer signals onto the deepest writer's layer
+(preserving last-writer-wins by block id) and emits
+`Program::settle_order`. A read-write self-loop or a signal-level pseudo-cycle
+sets `has_comb_cycle` and keeps the legacy block-id order; NBA stores are not
+plane writes and create no comb-to-comb edges. `program_hash` mixes the new
+fields. refcpu runs the settle loop in `settle_order` (`XEZIM_NO_TOPO`
+reverts to block order); `XEZIM_SETTLE_STATS` reports the per-cycle pass
+histogram.
+
+Measured on Ibex hello (release, 2000 cycles, both orders):
+
+```text
+admission: signals=6875 rejected=0; program: 1372 blocks (26 clocked), 17343 insns, sig_stride=8057
+[settle-stats] cycles=2000 mean=1.000 max=2 topo=1346 hist={1: 1999, 2: 1}   layered
+[settle-stats] cycles=2000 mean=1.000 max=2 topo=1346 hist={1: 1999, 2: 1}   XEZIM_NO_TOPO
+```
+
+Findings: the elaborator already topologically sorts comb entries
+(`comb_compilation.rs::order_comb_entries`), so the inherited block order was
+dependency-valid all along and the legacy settle was already one-pass
+(R=1.000). Layering on Ibex keeps R at 1.000 with no cycle detected — the
+direct speedup estimate from the plan (3–4×) does not materialize on Ibex;
+the layering is kept as (a) the dependency infrastructure for active-block
+pruning, (b) a general guarantee for designs whose block order is not
+pre-sorted, and (c) the observable R metric. With R=1 established, the
+per-cycle device cost decomposes into ~17.3k op dispatches plus the settle
+snapshot tax (8057 words × copy+compare) — the next levers are active-block
+pruning and the dirty-bit convergence check.
+
+New tests: six `layer.rs` unit tests (chain, diamond, multi-writer
+alignment, self-loop fallback, pseudo-cycle fallback, all-clocked), the
+elaborated-design differential `topo_settle_order_matches_legacy_and_cpu`
+and the hand-built reversed-block-order executor test
+`topo_reversed_block_order_settle_matches_legacy`. Suite: 108/108.
+
+#### S4 — both WGSL kernels consume the layered order
+
+`Params` gained `n_comb` (0 = legacy block-id fallback, also forced by
+`XEZIM_NO_TOPO`); binding 23 carries `settle_order` as a read-only storage
+buffer on **both** placements (the Private kernel skips binding 22, which
+belongs to the Memory-only settle shadow). The settle loop selects
+`k = select(n_clocked + idx, settle_order[idx], n_comb != 0)` under the
+unified bound `n_comb_eff`; the out-of-range read in the fallback arm is
+dropped by `select` and WebGPU robustness defines out-of-bounds storage
+reads as 0. `naga` validation passes for both kernels; the full suite is
+108/108 with every Private/Memory placement test now exercising the layered
+path.
+
+Ibex end to end (release, layered kernels, `Memory` placement, 20000
+cycles): three GPU runs all `status=0` at 15.601–15.603 ms/cycle with
+`stop_cycle=20000` matching refcpu (`status=0`, 2.300 ms/cycle) — the
+layered kernel path is bit-consistent with the layered refcpu oracle on the
+full image. Throughput probes (8 and 64 lanes, 1000 cycles) also return
+`status lane0=0`. No speed change was expected: R was already 1.000 and the
+order matches block order on this design (§ above).
+
+Also fixed here: the bench's CPU baseline `chdir`s into a scratch dir
+before re-elaborating, so relative `-I`/source paths parsed from a relative
+args-file path broke the include search (`prim_assert.sv` not found). The
+bench now resolves its CLI paths against the original working directory;
+the CPU arm runs again (0.65 s).
+
+One flaky note: the first full-suite run after the S4 kernel edits showed a
+single corpus RTL failure (`vpi_control(vpiFinish) did not end the run`)
+that never reproduced across three corpus reruns and two further full-suite
+runs (all 108/108). Root cause unknown; watch for recurrence.
+
+
 ## 3. Correctness evidence
 
 Current event-scheduler, fused-gate and wide-scalar verification: debug build on

@@ -1,0 +1,524 @@
+//! Compile-time topological layering of comb blocks for a one-pass settle.
+//!
+//! The settle loop historically runs every comb block, in block order,
+//! repeatedly until the signal plane stops changing (`R` passes per cycle).
+//! For an acyclic comb network the block order carries no dependency
+//! information, so each pass repeats work whose inputs already settled: with
+//! a topological execution order every block can run exactly once per cycle.
+//!
+//! This module extracts each comb block's signal-plane read/write sets from
+//! the lowered two-state op stream, builds the writer→reader dependency
+//! graph, and emits `settle_order` — comb block ids sorted by (topological
+//! layer, block id). Executing in that order converges in one pass; the
+//! snapshot-compare fallback passes stay in place and simply never fire.
+//!
+//! # Semantic contract
+//!
+//! * **Writer alignment.** The legacy semantics of two comb blocks writing
+//!   one signal is last-writer-wins by block id (each settle pass runs in
+//!   block order). Layering would otherwise reorder independent writers, so
+//!   all writers of one signal are pulled up to the deepest writer's layer,
+//!   keeping the in-layer block-id order identical to the legacy order.
+//! * **NBA writes are not plane writes.** Non-blocking stores only queue;
+//!   `commit_nba` lands after the settle loop, so they create no comb-to-comb
+//!   dependency and are excluded from the write sets.
+//! * **Cycle fallback.** A read-write self-loop or a signal-level
+//!   pseudo-cycle (two blocks whose disjoint bit ranges alias one signal)
+//!   makes one-pass convergence impossible. The whole design then falls back
+//!   to the legacy block-id order (`settle_order` stays block-sorted) and
+//!   [`Layering::has_cycle`] reports the condition; the iterative settle is
+//!   bit-identical to the pre-layering behavior.
+//! * **Packed RAM.** Comb blocks never write packed RAM (admission refuses),
+//!   so mem-plane reads are settle-constant and element descriptors tagged
+//!   `ELEM_PACKED_FLAG` are ignored.
+//!
+//! The op match below is exhaustive on purpose: a new opcode that touches
+//! the signal plane must be classified here or layering panics at build time
+//! instead of silently mis-ordering blocks. A *missed* classification can
+//! only cost performance (the snapshot fallback repairs the plane), never
+//! correctness — the panic exists to keep that safety net unused.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::ir::{BlockKind, ELEM_PACKED_FLAG, Op, Program};
+
+/// Layering result for one program.
+pub struct Layering {
+    /// Comb block ids in (topological layer, block id) order. Block-id sorted
+    /// (i.e. the legacy order) when a cycle was detected.
+    pub order: Vec<u32>,
+    /// A comb read-write self-loop or signal-level pseudo-cycle exists: the
+    /// settle loop must keep its iterative fallback passes.
+    pub has_cycle: bool,
+}
+
+/// Signal-id range an element descriptor addresses, or `None` for packed RAM
+/// (settle-constant on the comb path: admission refuses comb RAM writes).
+fn elem_signal_range(program: &Program, off: u32) -> Option<(u32, u32)> {
+    let w = &program.elem_words;
+    let first = *w.get(off as usize)?;
+    if first & ELEM_PACKED_FLAG != 0 {
+        return None;
+    }
+    let lo = *w.get(off as usize + 1)? as i64;
+    let hi = *w.get(off as usize + 2)? as i64;
+    if hi < lo {
+        return None;
+    }
+    Some((first, first.saturating_add((hi - lo) as u32)))
+}
+
+/// Extract one block's signal-plane read/write sets from its op stream.
+fn block_reads_writes(
+    program: &Program,
+    bi: usize,
+    reads: &mut BTreeSet<u32>,
+    writes: &mut BTreeSet<u32>,
+) {
+    let b = &program.blocks[bi];
+    let body = &program.insns[b.start as usize..(b.start + b.len) as usize];
+    for insn in body {
+        let f = insn.f;
+        match Op::from_code(insn.op) {
+            // ---- signal-plane reads ------------------------------------
+            Some(Op::LoadSig)
+            | Some(Op::SigBit)
+            | Some(Op::SigRange)
+            | Some(Op::SigBitWide)
+            | Some(Op::SigRangeWide)
+            | Some(Op::WLoadSig)
+            | Some(Op::WSigRange) => {
+                reads.insert(f[1]);
+            }
+            Some(Op::BrSigFalse) | Some(Op::SigRangeDyn) => {
+                reads.insert(f[1]);
+            }
+            // Element ops address `first ..= first + (hi - lo)` through a
+            // runtime index, so the whole descriptor range is touched.
+            Some(Op::ElemLoad) | Some(Op::WElemLoad) => {
+                if let Some((lo, hi)) = elem_signal_range(program, f[0]) {
+                    for s in lo..=hi {
+                        reads.insert(s);
+                    }
+                }
+            }
+            // NBA sourced from the plane: the index signal (read) plus the
+            // element source range; the queue destination is not a plane write.
+            Some(Op::NbaFromElem) | Some(Op::WNbaFromElem) => {
+                reads.insert(f[2]);
+                if let Some((lo, hi)) = elem_signal_range(program, f[0]) {
+                    for s in lo..=hi {
+                        reads.insert(s);
+                    }
+                }
+            }
+            Some(Op::ElemStoreNbaFromSig) => {
+                reads.insert(f[2]);
+            }
+            // ---- blocking (plane) writes --------------------------------
+            Some(Op::Store)
+            | Some(Op::RangeStore)
+            | Some(Op::WStore)
+            | Some(Op::WRangeStore)
+            | Some(Op::RangeFillW)
+            | Some(Op::RangeStoreW)
+            | Some(Op::BitStoreDyn)
+            | Some(Op::RangeStoreDyn) => {
+                writes.insert(f[0]);
+            }
+            Some(Op::ElemStore) | Some(Op::WElemStore) => {
+                if let Some((lo, hi)) = elem_signal_range(program, f[0]) {
+                    for s in lo..=hi {
+                        writes.insert(s);
+                    }
+                }
+            }
+            // NBA-only stores, register arithmetic, control flow, constants:
+            // no signal-plane access. Listed explicitly so a future opcode
+            // touching the plane cannot slip through unclassified.
+            Some(Op::Halt)
+            | Some(Op::Const)
+            | Some(Op::Bit)
+            | Some(Op::Range)
+            | Some(Op::Xor)
+            | Some(Op::And)
+            | Some(Op::Or)
+            | Some(Op::Not)
+            | Some(Op::XorC)
+            | Some(Op::EqC)
+            | Some(Op::Add)
+            | Some(Op::Sub)
+            | Some(Op::Mul)
+            | Some(Op::Mod)
+            | Some(Op::Div)
+            | Some(Op::Negate)
+            | Some(Op::Mask)
+            | Some(Op::Shl)
+            | Some(Op::Shr)
+            | Some(Op::AShr)
+            | Some(Op::Eq)
+            | Some(Op::Neq)
+            | Some(Op::Lt)
+            | Some(Op::Leq)
+            | Some(Op::Gt)
+            | Some(Op::Geq)
+            | Some(Op::CmpS)
+            | Some(Op::Sel)
+            | Some(Op::LogNot)
+            | Some(Op::LogAnd)
+            | Some(Op::LogOr)
+            | Some(Op::RedOr)
+            | Some(Op::RedAnd)
+            | Some(Op::RedXor)
+            | Some(Op::Concat2)
+            | Some(Op::StoreNba)
+            | Some(Op::ConstStoreNba)
+            | Some(Op::RangeStoreNba)
+            | Some(Op::BrFalse)
+            | Some(Op::BrNz)
+            | Some(Op::Jmp)
+            | Some(Op::Nop)
+            | Some(Op::WConst)
+            | Some(Op::WXor)
+            | Some(Op::WAnd)
+            | Some(Op::WOr)
+            | Some(Op::WNot)
+            | Some(Op::WSel)
+            | Some(Op::WConcatPart)
+            | Some(Op::WMask)
+            | Some(Op::WRepl)
+            | Some(Op::WStoreNba)
+            | Some(Op::WRangeStoreNba)
+            | Some(Op::WRedOr)
+            | Some(Op::WRedAnd)
+            | Some(Op::WRangeFromW)
+            | Some(Op::WBitFromW)
+            | Some(Op::WFromN)
+            | Some(Op::NFromW)
+            | Some(Op::WCopy)
+            | Some(Op::CaseJmp)
+            | Some(Op::CaseMaskJmp)
+            | Some(Op::BitDyn)
+            | Some(Op::RangeSelW)
+            | Some(Op::RangeStoreNbaDyn)
+            | Some(Op::ElemStoreNba)
+            | Some(Op::WRange)
+            | Some(Op::WAShr)
+            | Some(Op::RangeFillNbaW)
+            | Some(Op::RangeStoreNbaW)
+            | Some(Op::DivS)
+            | Some(Op::WElemStoreNba)
+            | Some(Op::WAdd64)
+            | Some(Op::WSub64)
+            | Some(Op::WCmp64)
+            | Some(Op::WNeg64)
+            | Some(Op::WRedXor)
+            | Some(Op::SExt)
+            | Some(Op::WMul64)
+            | Some(Op::Finish)
+            | Some(Op::WShl)
+            | Some(Op::WShr) => {}
+            // Unknown opcode or a future plane-touching op: fail loudly here
+            // instead of silently mis-ordering settle blocks.
+            other => panic!(
+                "settle layering: opcode {other:?} (f={f:?}) is not classified \
+                 in the signal-plane read/write table (block {bi})"
+            ),
+        }
+    }
+}
+
+/// Build the settle execution order for `program`.
+pub fn build(program: &Program) -> Layering {
+    let comb: Vec<usize> = program
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.kind == BlockKind::Comb)
+        .map(|(i, _)| i)
+        .collect();
+    let n_comb = comb.len();
+    if n_comb == 0 {
+        return Layering {
+            order: Vec::new(),
+            has_cycle: false,
+        };
+    }
+
+    let mut comb_reads: Vec<BTreeSet<u32>> = Vec::with_capacity(n_comb);
+    let mut comb_writes: Vec<BTreeSet<u32>> = Vec::with_capacity(n_comb);
+    for &bi in &comb {
+        let mut reads = BTreeSet::new();
+        let mut writes = BTreeSet::new();
+        block_reads_writes(program, bi, &mut reads, &mut writes);
+        comb_reads.push(reads);
+        comb_writes.push(writes);
+    }
+
+    // Per-signal comb writer lists.
+    let mut writers_of: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (pos, writes) in comb_writes.iter().enumerate() {
+        for &s in writes {
+            writers_of.entry(s).or_default().push(pos);
+        }
+    }
+
+    // Dependency edges: A -> B when comb A writes a signal comb B reads.
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n_comb];
+    let mut indeg = vec![0u32; n_comb];
+    let has_cycle = comb_writes
+        .iter()
+        .zip(&comb_reads)
+        .any(|(w, r)| w.iter().any(|s| r.contains(s)));
+    for (bpos, reads) in comb_reads.iter().enumerate() {
+        for &s in reads {
+            if let Some(ws) = writers_of.get(&s) {
+                for &apos in ws {
+                    if apos == bpos {
+                        continue;
+                    }
+                    succ[apos].push(bpos);
+                    indeg[bpos] += 1;
+                }
+            }
+        }
+    }
+
+    // Layered Kahn. Blocks left with in-degree > 0 form a signal-level cycle
+    // (a real comb loop or a bit-disjoint alias the signal-level analysis
+    // cannot see through): fall back to the legacy order entirely.
+    let mut layer = vec![0u32; n_comb];
+    let mut frontier: Vec<usize> = (0..n_comb).filter(|&i| indeg[i] == 0).collect();
+    let mut cur_layer = 0u32;
+    let mut processed = 0usize;
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for &a in &frontier {
+            layer[a] = cur_layer;
+        }
+        for &a in &frontier {
+            for &b in &succ[a] {
+                indeg[b] -= 1;
+                if indeg[b] == 0 {
+                    next.push(b);
+                }
+            }
+        }
+        processed += frontier.len();
+        cur_layer += 1;
+        frontier = next;
+    }
+    if processed < n_comb {
+        return Layering {
+            order: comb.iter().map(|&b| b as u32).collect(),
+            has_cycle: true,
+        };
+    }
+
+    // Joint fixed point: dependency constraints (reader strictly above its
+    // deepest writer) plus writer alignment (all writers of one signal share
+    // the deepest writer's layer, preserving last-writer-wins by block id).
+    // The Kahn layers already satisfy every constraint; alignment lift and
+    // its downstream repair converge after a few passes.
+    let multi_writers: Vec<Vec<usize>> = writers_of
+        .values()
+        .filter(|ws| ws.len() > 1)
+        .cloned()
+        .collect();
+    let mut guard = 0usize;
+    loop {
+        guard += 1;
+        assert!(
+            guard <= n_comb + 8,
+            "settle layering: alignment fixed point did not converge"
+        );
+        let mut changed = false;
+        for a in 0..n_comb {
+            for &b in &succ[a] {
+                if layer[b] <= layer[a] {
+                    layer[b] = layer[a] + 1;
+                    changed = true;
+                }
+            }
+        }
+        for ws in &multi_writers {
+            let target = ws.iter().map(|&i| layer[i]).max().unwrap();
+            for &w in ws {
+                if layer[w] != target {
+                    layer[w] = target;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut order: Vec<(u32, u32)> = comb
+        .iter()
+        .zip(&layer)
+        .map(|(&b, &l)| (l, b as u32))
+        .collect();
+    order.sort_unstable();
+    Layering {
+        order: order.into_iter().map(|(_, b)| b).collect(),
+        has_cycle,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ir::{Block, BlockKind, Insn, MAX_SETTLE, NBA_CAP, Program, Signal};
+    use super::*;
+
+    /// `blocks`: (kind, insns) pairs in block order; `widths`: signal widths.
+    fn prog(blocks: Vec<(BlockKind, Vec<Insn>)>, widths: &[u32]) -> Program {
+        let mut insns = Vec::new();
+        let mut desc = Vec::new();
+        for (kind, body) in blocks {
+            let start = insns.len() as u32;
+            insns.extend(body);
+            insns.push(Insn::new(Op::Halt, [0; 5]));
+            desc.push(Block {
+                start,
+                len: (insns.len() as u32) - start,
+                kind,
+                clock_sig: u32::MAX,
+                edge: 0,
+                event: 0,
+            });
+        }
+        let mut p = Program {
+            insns,
+            blocks: desc,
+            num_regs: 4,
+            signals: widths.iter().map(|&w| Signal::new(w, false)).collect(),
+            nba_cap: NBA_CAP,
+            max_settle: MAX_SETTLE,
+            reg_words: 0,
+            sig_stride: 0,
+            const_words: Vec::new(),
+            jump_words: Vec::new(),
+            elem_words: Vec::new(),
+            mem_segs: Vec::new(),
+            mem_init: Vec::new(),
+            mem_stride: 0,
+            sig_xz_init: Vec::new(),
+            mem_xz_init: Vec::new(),
+            four_state: false,
+            settle_order: Vec::new(),
+            has_comb_cycle: false,
+        };
+        p.finalize();
+        p
+    }
+
+    fn load(dst: u32, sig: u32) -> Insn {
+        Insn::new(Op::LoadSig, [dst, sig, 0, 0, 0])
+    }
+    fn store(sig: u32, src: u32) -> Insn {
+        Insn::new(Op::Store, [sig, src, u32::MAX, 0, 0])
+    }
+
+    #[test]
+    fn layers_a_chain_in_dependency_order() {
+        let p = prog(
+            vec![
+                (BlockKind::Clocked, vec![]),
+                (BlockKind::Comb, vec![load(0, 2), store(0, 0)]), // b1: s0 = s2
+                (BlockKind::Comb, vec![load(0, 0), store(1, 0)]), // b2: s1 = s0
+                (BlockKind::Comb, vec![load(0, 1), store(3, 0)]), // b3: s3 = s1
+            ],
+            &[8, 8, 8, 8],
+        );
+        let l = build(&p);
+        assert!(!l.has_cycle);
+        assert_eq!(l.order, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn layers_a_diamond() {
+        let p = prog(
+            vec![
+                (BlockKind::Clocked, vec![]),
+                (BlockKind::Comb, vec![load(0, 4), store(0, 0)]), // b1: s0 = s4
+                (BlockKind::Comb, vec![load(0, 0), store(1, 0)]), // b2: s1 = s0
+                (BlockKind::Comb, vec![load(0, 0), store(2, 0)]), // b3: s2 = s0
+                (BlockKind::Comb, vec![load(0, 1), store(3, 0)]), // b4: s3 = s1|s2
+            ],
+            &[8, 8, 8, 8, 8],
+        );
+        let l = build(&p);
+        assert!(!l.has_cycle);
+        assert_eq!(l.order.first(), Some(&1));
+        assert_eq!(l.order.last(), Some(&4));
+        let pos = |b| l.order.iter().position(|&x| x == b).unwrap();
+        assert!(pos(2) < pos(4) && pos(3) < pos(4));
+    }
+
+    #[test]
+    fn aligns_multi_writers_preserving_last_writer_wins() {
+        // b1 writes s0 after a dependency hop (layer 1); b3 writes s0 with no
+        // dependencies (layer 0). Alignment must pull b3 to b1's layer, and
+        // the in-layer block-id order must keep b3 (higher id) last — the
+        // legacy last-writer-wins winner.
+        let p = prog(
+            vec![
+                (BlockKind::Clocked, vec![]),
+                (BlockKind::Comb, vec![load(0, 2), store(0, 0)]), // b1: s0 = s2
+                (BlockKind::Comb, vec![load(0, 3), store(2, 0)]), // b2: s2 = s3
+                (BlockKind::Comb, vec![store(0, 1)]),             // b3: s0 = r1
+            ],
+            &[8, 8, 8, 8],
+        );
+        let l = build(&p);
+        assert!(!l.has_cycle);
+        let pos = |b| l.order.iter().position(|&x| x == b).unwrap();
+        assert!(pos(2) < pos(1), "b2 feeds b1");
+        assert!(
+            pos(1) < pos(3),
+            "b3 aligned into b1's layer and stays the last writer"
+        );
+    }
+
+    #[test]
+    fn self_loop_falls_back_to_block_order() {
+        let p = prog(
+            vec![
+                (BlockKind::Clocked, vec![]),
+                (BlockKind::Comb, vec![load(0, 1), store(1, 0)]), // b1: s1 = s1 comb latch
+                (BlockKind::Comb, vec![store(2, 1)]),             // b2
+            ],
+            &[8, 8, 8],
+        );
+        let l = build(&p);
+        assert!(l.has_cycle);
+        assert_eq!(l.order, vec![1, 2], "legacy block-id order");
+    }
+
+    #[test]
+    fn signal_level_pseudo_cycle_falls_back() {
+        // b1: s2 = s3 ; b2: s3 = s2 — a signal-level cycle the bit-level
+        // analysis could see through but we do not attempt: fall back.
+        let p = prog(
+            vec![
+                (BlockKind::Clocked, vec![]),
+                (BlockKind::Comb, vec![load(0, 3), store(2, 0)]),
+                (BlockKind::Comb, vec![load(0, 2), store(3, 0)]),
+            ],
+            &[8, 8, 8, 8],
+        );
+        let l = build(&p);
+        assert!(l.has_cycle);
+        assert_eq!(l.order, vec![1, 2]);
+    }
+
+    #[test]
+    fn empty_order_for_all_clocked() {
+        let p = prog(vec![(BlockKind::Clocked, vec![])], &[8]);
+        let l = build(&p);
+        assert!(l.order.is_empty());
+        assert!(!l.has_cycle);
+    }
+}

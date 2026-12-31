@@ -1418,6 +1418,8 @@ impl Simulator {
             sig_xz_init,
             mem_xz_init,
             four_state,
+            settle_order: Vec::new(),
+            has_comb_cycle: false,
         };
         // A wide-signal NBA-only block has no wide register op, so the lowerer
         // leaves `reg_words` at 0; its NBA snapshot still needs one slot per
@@ -1439,6 +1441,13 @@ impl Simulator {
         }
 
         program.finalize();
+
+        // One-pass settle: layer comb blocks by signal-plane dependency. A
+        // cycle (self read-write loop or signal-level pseudo-cycle) keeps the
+        // legacy block-id order and the iterative settle.
+        let layering = crate::compiler::gpu::layer::build(&program);
+        program.settle_order = layering.order;
+        program.has_comb_cycle = layering.has_cycle;
 
         Design {
             program,

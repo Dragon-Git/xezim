@@ -22,6 +22,9 @@ struct Params {
     // flag, not part of the cached program record.
     four_state: u32,
     event_mode: u32,
+    // Comb blocks in (topological layer, block id) order. 0 disables the
+    // layered settle: the loop falls back to the legacy block-id order.
+    n_comb: u32,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -59,6 +62,9 @@ struct Params {
 // change across a settle pass, not the first store (a clear-then-rewrite
 // block keeps intermediate stores from faking progress).
 @group(0) @binding(22) var<storage, read_write> settle_shadow: array<u32>;
+// Comb blocks in (topological layer, block id) order: executing the settle
+// loop in this order converges in one pass for acyclic comb networks.
+@group(0) @binding(23) var<storage, read> settle_order: array<u32>;
 
 const CMD_POKE: u32 = 0u;
 const CMD_CHECK: u32 = 1u;
@@ -2775,6 +2781,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         var settled = 0u;
         let img = lane * P.sig_stride;
+        // Layered settle: n_comb > 0 runs comb blocks in topological order
+        // (one pass converges for acyclic networks); n_comb == 0 keeps the
+        // legacy block-id order. `select` evaluates both arms, but the
+        // out-of-range `settle_order[idx]` read is dropped by the select and
+        // WebGPU robustness defines out-of-bounds storage reads as 0.
+        let n_comb_eff = select(P.n_blocks - P.n_clocked, P.n_comb, P.n_comb != 0u);
         for (var it: u32 = 0u; it < P.max_settle; it = it + 1u) {
             changed = 0u;
             // Snapshot the signal plane; convergence is the NET change over
@@ -2782,7 +2794,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
                 settle_shadow[img + i] = sigs[img + i];
             }
-            for (var k: u32 = P.n_clocked; k < P.n_blocks; k = k + 1u) {
+            for (var idx: u32 = 0u; idx < n_comb_eff; idx = idx + 1u) {
+                let k = select(P.n_clocked + idx, settle_order[idx], P.n_comb != 0u);
                 let rc = run_block(k);
                 if (rc != ST_OK) {
                     status = rc;

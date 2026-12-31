@@ -2805,6 +2805,20 @@ pub fn run_lane_with_commands(
         settle_watch: Vec::new(),
     };
     let n_clocked = program.clocked_blocks().count() as u32;
+    // One-pass settle: comb blocks in topological (layer, block-id) order so
+    // every block runs exactly once per cycle for acyclic comb networks.
+    // Cycle designs, un-layered programs or XEZIM_NO_TOPO keep the legacy
+    // block-id order (bit-identical to the pre-layering behavior).
+    let settle_seq: Vec<u32> = if program.has_comb_cycle
+        || program.settle_order.is_empty()
+        || std::env::var_os("XEZIM_NO_TOPO").is_some()
+    {
+        (n_clocked..program.blocks.len() as u32).collect()
+    } else {
+        program.settle_order.clone()
+    };
+    // Per-cycle settle iteration counts, reported by XEZIM_SETTLE_STATS.
+    let mut settle_iters: Vec<u32> = Vec::new();
     let event_mode = program.event_mode();
     let edge_plane = edge_plane_words(program);
     let mut edge_state = vec![0u32; program.edge_state_words() as usize];
@@ -2922,7 +2936,7 @@ pub fn run_lane_with_commands(
                 settle_snapshot.clear();
                 settle_snapshot.extend_from_slice(&lane.sigs);
             }
-            for k in n_clocked..program.blocks.len() as u32 {
+            for &k in &settle_seq {
                 let rc = lane.run_block(k);
                 if rc != ST_OK {
                     status = rc;
@@ -2950,6 +2964,9 @@ pub fn run_lane_with_commands(
                 );
             }
             lane.settle_watch.clear();
+        }
+        if std::env::var_os("XEZIM_SETTLE_STATS").is_some() {
+            settle_iters.push(settle_it);
         }
         if !settled {
             status = ST_SETTLE;
@@ -3015,6 +3032,21 @@ pub fn run_lane_with_commands(
             }
         }
         done += 1;
+    }
+    if std::env::var_os("XEZIM_SETTLE_STATS").is_some() && !settle_iters.is_empty() {
+        let mut hist: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+        for &it in &settle_iters {
+            *hist.entry(it).or_insert(0) += 1;
+        }
+        let sum: u64 = settle_iters.iter().map(|&i| i as u64).sum();
+        eprintln!(
+            "[settle-stats] cycles={} mean={:.3} max={} topo={} hist={:?}",
+            settle_iters.len(),
+            sum as f64 / settle_iters.len() as f64,
+            *settle_iters.iter().max().unwrap_or(&0),
+            program.settle_order.len(),
+            hist
+        );
     }
     RefRun {
         signals: lane.sigs,

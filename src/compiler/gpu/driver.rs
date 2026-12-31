@@ -222,6 +222,9 @@ struct Params {
     /// 1 when clock/reset events are evaluated per block. The legacy path runs
     /// every clocked block once per tick and does not index edge_state.
     event_mode: u32,
+    /// Comb blocks in (topological layer, block id) order. 0 disables the
+    /// layered settle: the kernels fall back to the legacy block-id order.
+    n_comb: u32,
 }
 
 /// Outcome of one lane after the chunked run finished.
@@ -783,6 +786,10 @@ pub fn run_batch_with_commands_and_workgroup(
             if placement == Placement::Memory {
                 bgl_entries.push(storage(22, false));
             }
+            // Both kernels execute the settle loop over the topological comb
+            // order (binding 23); an empty order selects the legacy block-id
+            // path inside the shader via `n_comb == 0`.
+            bgl_entries.push(storage(23, true));
             let bgl = g
                 .device
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1127,6 +1134,18 @@ pub fn run_batch_with_commands_and_workgroup(
     } else {
         dummy_mask_buf.clone()
     };
+    // Comb-block settle order for the layered settle (both placements). An
+    // empty order binds a one-word zero buffer and `n_comb == 0` keeps the
+    // legacy block-id order inside the kernel.
+    let order_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("xezim-settle-order"),
+        contents: bytemuck::cast_slice(if program.settle_order.is_empty() {
+            &[0u32]
+        } else {
+            &program.settle_order
+        }),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    });
 
     let mut bind_group_entries: Vec<wgpu::BindGroupEntry> = vec![
         wgpu::BindGroupEntry {
@@ -1224,6 +1243,10 @@ pub fn run_batch_with_commands_and_workgroup(
             resource: settle_buf.as_entire_binding(),
         });
     }
+    bind_group_entries.push(wgpu::BindGroupEntry {
+        binding: 23,
+        resource: order_buf.as_entire_binding(),
+    });
     let bind_group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("xezim-gpu-bg"),
         layout: &cached._bgl,
@@ -1254,6 +1277,13 @@ pub fn run_batch_with_commands_and_workgroup(
             n_checks,
             four_state: u32::from(program.four_state),
             event_mode: u32::from(event_mode),
+            // XEZIM_NO_TOPO matches the refcpu revert switch: force the
+            // legacy block-id settle inside the kernels.
+            n_comb: if std::env::var_os("XEZIM_NO_TOPO").is_some() {
+                0
+            } else {
+                program.settle_order.len() as u32
+            },
         };
         g.queue
             .write_buffer(&param_buf, 0, bytemuck::bytes_of(&params));

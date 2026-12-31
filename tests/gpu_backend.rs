@@ -481,6 +481,8 @@ fn kernel_matches_reference_on_random_programs() {
             sig_xz_init: Vec::new(),
             mem_xz_init: Vec::new(),
             four_state: false,
+        settle_order: Vec::new(),
+        has_comb_cycle: false,
         };
         program.finalize();
         let init: Vec<u32> = (0..n_sigs)
@@ -543,6 +545,8 @@ fn fault_status_and_cycles_persist_across_chunks() {
         sig_xz_init: Vec::new(),
         mem_xz_init: Vec::new(),
         four_state: false,
+    settle_order: Vec::new(),
+    has_comb_cycle: false,
     };
     program.finalize();
     let init = vec![0u32];
@@ -691,6 +695,8 @@ fn wide_feature_program(width: u32) -> (ir::Program, Vec<u32>) {
         sig_xz_init: Vec::new(),
         mem_xz_init: Vec::new(),
         four_state: false,
+    settle_order: Vec::new(),
+    has_comb_cycle: false,
     };
     program.blocks[0].len = program.insns.len() as u32;
     program.finalize();
@@ -995,6 +1001,8 @@ fn wide_random_programs_match_reference_on_both_kernels() {
                 sig_xz_init: Vec::new(),
                 mem_xz_init: Vec::new(),
                 four_state: false,
+            settle_order: Vec::new(),
+            has_comb_cycle: false,
             };
             program.blocks[0].len = program.insns.len() as u32;
             program.finalize();
@@ -1051,6 +1059,8 @@ fn wide_range_fill_matches_reference_on_both_kernels() {
             sig_xz_init: Vec::new(),
             mem_xz_init: Vec::new(),
             four_state: false,
+        settle_order: Vec::new(),
+        has_comb_cycle: false,
         };
         program.blocks[0].len = program.insns.len() as u32;
         program.finalize();
@@ -1958,6 +1968,8 @@ fn direct_program(
         sig_xz_init: Vec::new(),
         mem_xz_init: Vec::new(),
         four_state: false,
+    settle_order: Vec::new(),
+    has_comb_cycle: false,
     };
     program.finalize();
     program
@@ -1998,6 +2010,8 @@ fn direct_four_state_program(
         sig_xz_init,
         mem_xz_init: Vec::new(),
         four_state: true,
+    settle_order: Vec::new(),
+    has_comb_cycle: false,
     };
     program.finalize();
     program
@@ -2042,6 +2056,8 @@ fn direct_four_state_packed_program(
         sig_xz_init,
         mem_xz_init,
         four_state: true,
+    settle_order: Vec::new(),
+    has_comb_cycle: false,
     };
     program.finalize();
     program
@@ -2126,6 +2142,8 @@ fn direct_four_state_wide_program(
         sig_xz_init,
         mem_xz_init: Vec::new(),
         four_state: true,
+    settle_order: Vec::new(),
+    has_comb_cycle: false,
     };
     program.finalize();
     program
@@ -3740,6 +3758,8 @@ fn elem_program(
         sig_xz_init: Vec::new(),
         mem_xz_init: Vec::new(),
         four_state: false,
+    settle_order: Vec::new(),
+    has_comb_cycle: false,
     };
     program.finalize();
     program
@@ -3781,6 +3801,8 @@ fn wide_elem_program(
         sig_xz_init: Vec::new(),
         mem_xz_init: Vec::new(),
         four_state: false,
+    settle_order: Vec::new(),
+    has_comb_cycle: false,
     };
     program.finalize();
     program
@@ -3834,6 +3856,8 @@ fn packed_program(
         sig_xz_init: Vec::new(),
         mem_xz_init: Vec::new(),
         four_state: false,
+    settle_order: Vec::new(),
+    has_comb_cycle: false,
     };
     program.finalize();
     program.validate().expect("packed program metadata");
@@ -3882,6 +3906,8 @@ fn wide_packed_program(
         sig_xz_init: Vec::new(),
         mem_xz_init: Vec::new(),
         four_state: false,
+    settle_order: Vec::new(),
+    has_comb_cycle: false,
     };
     program.finalize();
     program.validate().expect("wide packed program metadata");
@@ -3933,6 +3959,8 @@ fn wide_four_state_packed_program(
         sig_xz_init,
         mem_xz_init,
         four_state: true,
+    settle_order: Vec::new(),
+    has_comb_cycle: false,
     };
     program.finalize();
     program
@@ -4715,6 +4743,8 @@ fn packed_ram_multiple_segments_remain_isolated_on_memory() {
         sig_xz_init: Vec::new(),
         mem_xz_init: Vec::new(),
         four_state: false,
+    settle_order: Vec::new(),
+    has_comb_cycle: false,
     };
     program.finalize();
     program
@@ -5974,4 +6004,217 @@ fn arithmetic_shr_by_zero_matches_cpu() {
         design.capability_report()
     );
     assert_agree(&gpu, &cpu);
+}
+
+/// One-pass topological settle must be indistinguishable from the legacy
+/// multi-pass block-order settle. The fixture declares `fwd_hi` before its
+/// feed `fwd_lo`, so the dependency order runs against block order and the
+/// legacy loop needs several passes per cycle while the layered order
+/// converges in one — both must land on the same image, and the four-state
+/// interpreter must agree on every signal.
+#[test]
+fn topo_settle_order_matches_legacy_and_cpu() {
+    let body = r#"
+  reg [7:0] stage = 8'd3;
+  wire [7:0] fwd_hi;
+  wire [7:0] fwd_lo;
+  wire [7:0] chain;
+  assign fwd_hi = fwd_lo + 8'd1;
+  assign fwd_lo = stage + 8'd1;
+  assign chain = fwd_hi + 8'd1;
+  always @(posedge clk) stage <= fwd_lo;
+"#;
+    let cycles = 5;
+    let src = with_clock(body, cycles);
+    let mut sim0 = xezim::simulate(&src, 0).expect("elaboration");
+    sim0.prepare_gpu_time_zero();
+    let design = sim0.gpu_design();
+    assert!(
+        design.rejected.is_empty(),
+        "layering fixture was refused:\n{}",
+        design.capability_report()
+    );
+    assert!(
+        !design.program.has_comb_cycle,
+        "fixture must be acyclic"
+    );
+    let order = &design.program.settle_order;
+    assert!(!order.is_empty(), "layering must have run");
+    let n_clocked = design.program.clocked_blocks().count() as u32;
+    let block_order: Vec<u32> = (n_clocked..design.program.blocks.len() as u32).collect();
+    // The CPU model already topologically reorders comb entries before
+    // extraction, so the layered order usually agrees with block order; what
+    // must hold is full coverage of the comb blocks in dependency-valid order.
+    let sorted = |v: &[u32]| -> Vec<u32> {
+        let mut s = v.to_vec();
+        s.sort_unstable();
+        s
+    };
+    assert_eq!(
+        sorted(order),
+        sorted(&block_order),
+        "layered order must cover exactly the comb blocks"
+    );
+
+    let mut init = vec![0u32; design.program.sig_stride as usize];
+    for (i, n) in design.names.iter().enumerate() {
+        let meta = &design.program.signals[i];
+        let v = sim0
+            .get_signal_value(n)
+            .and_then(|v| v.to_u64())
+            .unwrap_or(0);
+        for w in 0..meta.words as usize {
+            let shift = 32 * w;
+            init[meta.offset as usize + w] = if shift < 64 { (v >> shift) as u32 } else { 0 };
+        }
+    }
+
+    let reference = refcpu::run_lane(&design.program, &init, cycles);
+    assert_eq!(
+        reference.outcome.unwrap().status,
+        refcpu::ST_OK,
+        "layered refcpu lane faulted"
+    );
+
+    // Same program with the legacy block-order settle: bit-identical image.
+    let mut legacy = design.program.clone();
+    legacy.settle_order = block_order;
+    let legacy_run = refcpu::run_lane(&legacy, &init, cycles);
+    assert_eq!(
+        reference.signals, legacy_run.signals,
+        "one-pass layered settle must equal the legacy multi-pass settle"
+    );
+
+    // And the four-state interpreter agrees on every signal.
+    let sim1 = xezim::simulate(&src, max_time(cycles)).expect("cpu simulation");
+    let gpu = by_name(&design, &reference.signals);
+    let cpu = cpu_by_name(&sim1, &design);
+    for name in ["stage", "fwd_lo", "fwd_hi", "chain"] {
+        assert_eq!(
+            gpu[name], cpu[name],
+            "{name}: gpu={:#x} cpu={:#x}",
+            gpu[name], cpu[name]
+        );
+    }
+}
+
+/// Executor-level layering check with a hand-built program whose **block-id
+/// order runs against dependencies** (the consumer is declared first): the
+/// layered order must execute producer→consumer while the legacy block-order
+/// settle needs extra passes — both must land on the same final image. This
+/// exercises the reordering itself end to end, which the elaborated-design
+/// test above cannot (the CPU model pre-sorts its comb entries).
+#[test]
+fn topo_reversed_block_order_settle_matches_legacy() {
+    use xezim::compiler::gpu::ir::Op;
+    use xezim::compiler::gpu::layer;
+
+    fn push_block(
+        body: &[ir::Insn],
+        kind: ir::BlockKind,
+        blocks: &mut Vec<ir::Block>,
+        insns: &mut Vec<ir::Insn>,
+    ) {
+        let start = insns.len() as u32;
+        insns.extend_from_slice(body);
+        insns.push(ir::Insn::new(Op::Halt, [0; 5]));
+        blocks.push(ir::Block {
+            start,
+            len: (insns.len() as u32) - start,
+            kind,
+            clock_sig: u32::MAX,
+            edge: 0,
+            event: 0,
+        });
+    }
+
+    let mut insns: Vec<ir::Insn> = Vec::new();
+    let mut blocks: Vec<ir::Block> = Vec::new();
+    // b0 clocked feed: s1 <= s1 + 1 so every cycle moves the chain.
+    push_block(
+        &[
+            ir::Insn::new(Op::LoadSig, [1, 1, 0, 0, 0]),
+            ir::Insn::new(Op::Const, [2, 1, 0, 0, 0]),
+            ir::Insn::new(Op::Add, [0, 1, 2, 255, 0]),
+            ir::Insn::new(Op::StoreNba, [1, 0, 0, 255, 0]),
+        ],
+        ir::BlockKind::Clocked,
+        &mut blocks,
+        &mut insns,
+    );
+    // b1 (consumer, low block id): s2 = s3 — reads what b2 produces
+    push_block(
+        &[
+            ir::Insn::new(Op::LoadSig, [0, 3, 0, 0, 0]),
+            ir::Insn::new(Op::Store, [2, 0, u32::MAX, 0, 0]),
+        ],
+        ir::BlockKind::Comb,
+        &mut blocks,
+        &mut insns,
+    );
+    // b2 (producer): s3 = s1 + 1
+    push_block(
+        &[
+            ir::Insn::new(Op::LoadSig, [1, 1, 0, 0, 0]),
+            ir::Insn::new(Op::Add, [0, 1, 2, 255, 0]),
+            ir::Insn::new(Op::Store, [3, 0, 255, 0, 0]),
+        ],
+        ir::BlockKind::Comb,
+        &mut blocks,
+        &mut insns,
+    );
+    // b3 (chain tail): s0 = s2 + 1 — reads what b1 produces
+    push_block(
+        &[
+            ir::Insn::new(Op::LoadSig, [1, 2, 0, 0, 0]),
+            ir::Insn::new(Op::Add, [0, 1, 2, 255, 0]),
+            ir::Insn::new(Op::Store, [0, 0, 255, 0, 0]),
+        ],
+        ir::BlockKind::Comb,
+        &mut blocks,
+        &mut insns,
+    );
+    let mut p = ir::Program {
+        insns,
+        blocks,
+        num_regs: 4,
+        signals: vec![ir::Signal::new(8, false); 4],
+        nba_cap: ir::NBA_CAP,
+        max_settle: ir::MAX_SETTLE,
+        reg_words: 0,
+        sig_stride: 0,
+        const_words: Vec::new(),
+        jump_words: Vec::new(),
+        elem_words: Vec::new(),
+        mem_segs: Vec::new(),
+        mem_init: Vec::new(),
+        mem_stride: 0,
+        sig_xz_init: Vec::new(),
+        mem_xz_init: Vec::new(),
+        four_state: false,
+        settle_order: Vec::new(),
+        has_comb_cycle: false,
+    };
+    p.finalize();
+    let layering = layer::build(&p);
+    assert!(!layering.has_cycle);
+    p.settle_order = layering.order;
+    // Layered order: producer b2 before its consumer b1, chain tail last.
+    assert_eq!(p.settle_order, vec![2, 1, 3], "unexpected layered order");
+
+    let init = vec![0u32; p.sig_stride as usize];
+    let cycles = 4;
+    let reference = refcpu::run_lane(&p, &init, cycles);
+    assert_eq!(reference.outcome.unwrap().status, refcpu::ST_OK);
+
+    let mut legacy = p.clone();
+    legacy.settle_order = vec![1, 2, 3];
+    let legacy_run = refcpu::run_lane(&legacy, &init, cycles);
+    assert_eq!(
+        reference.signals, legacy_run.signals,
+        "layered settle must match the legacy multi-pass settle bit for bit"
+    );
+    // The chain actually advanced: s1 counts clock edges.
+    let s1 = reference.signals[p.signals[1].offset as usize];
+    assert_eq!(s1, 4, "clocked feed must tick once per cycle");
 }

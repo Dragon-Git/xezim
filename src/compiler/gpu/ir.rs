@@ -487,6 +487,15 @@ pub struct Program {
     /// [`program_hash`](super::manifest::program_hash), so two-state hashes
     /// stay byte-identical to the pre-four-state baseline.
     pub four_state: bool,
+    /// Comb blocks in (topological layer, block id) order: executing the
+    /// settle loop in this order converges in one pass for acyclic comb
+    /// networks. Empty on cycle fallback or when layering has not run; the
+    /// executors then keep the legacy block-id order.
+    pub settle_order: Vec<u32>,
+    /// A comb read-write self-loop or a signal-level pseudo-cycle exists, so
+    /// one-pass settle is impossible: `settle_order` is block-id sorted and
+    /// the settle loop keeps its iterative fallback passes.
+    pub has_comb_cycle: bool,
 }
 
 impl Program {
@@ -822,6 +831,8 @@ mod tests {
             sig_xz_init: Vec::new(),
             mem_xz_init: Vec::new(),
             four_state: false,
+            settle_order: Vec::new(),
+            has_comb_cycle: false,
         };
         program.finalize();
         assert_eq!(program.insn_words().len(), 2 * INSN_WORDS);
