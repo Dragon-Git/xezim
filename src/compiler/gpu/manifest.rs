@@ -159,6 +159,12 @@ pub fn program_hash(program: &Program) -> u64 {
     hash = mix_u32(hash, program.settle_order.len() as u32);
     hash = mix_u32(hash, u32::from(program.has_comb_cycle));
     hash = mix_slice(hash, &program.settle_order);
+    // The wavefront pruning tables are part of the schedule contract as well.
+    hash = mix_u32(hash, program.max_comb_layer);
+    hash = mix_slice(hash, &program.layer_block_offs);
+    hash = mix_slice(hash, &program.layer_blocks);
+    hash = mix_slice(hash, &program.block_reads_offs);
+    hash = mix_slice(hash, &program.block_reads);
 
     for sig in &program.signals {
         hash = mix_u32(hash, sig.width);

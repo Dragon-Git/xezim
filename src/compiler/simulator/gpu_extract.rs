@@ -1420,6 +1420,11 @@ impl Simulator {
             four_state,
             settle_order: Vec::new(),
             has_comb_cycle: false,
+            layer_block_offs: Vec::new(),
+            layer_blocks: Vec::new(),
+            block_reads_offs: Vec::new(),
+            block_reads: Vec::new(),
+            max_comb_layer: 0,
         };
         // A wide-signal NBA-only block has no wide register op, so the lowerer
         // leaves `reg_words` at 0; its NBA snapshot still needs one slot per
@@ -1444,10 +1449,36 @@ impl Simulator {
 
         // One-pass settle: layer comb blocks by signal-plane dependency. A
         // cycle (self read-write loop or signal-level pseudo-cycle) keeps the
-        // legacy block-id order and the iterative settle.
+        // legacy block-id order and the iterative settle; the wavefront
+        // pruning tables stay empty in that case.
         let layering = crate::compiler::gpu::layer::build(&program);
         program.settle_order = layering.order;
         program.has_comb_cycle = layering.has_cycle;
+        program.layer_block_offs = layering.layer_block_offs;
+        program.layer_blocks = layering.layer_blocks;
+        program.block_reads_offs = layering.block_reads_offs;
+        program.block_reads = layering.block_reads;
+        program.max_comb_layer = layering.max_comb_layer;
+        if layering.has_cycle {
+            let name = |b: u32| names.get(b as usize).map(|s| s.as_str()).unwrap_or("?");
+            eprintln!(
+                "[gpu-admit] comb cycle: {} self-loop(s) {:?}, {} scc member(s) {:?}",
+                layering.self_loop_blocks.len(),
+                layering
+                    .self_loop_blocks
+                    .iter()
+                    .map(|&b| name(b))
+                    .collect::<Vec<_>>(),
+                layering.cycle_blocks.len() - layering.self_loop_blocks.len(),
+                layering
+                    .cycle_blocks
+                    .iter()
+                    .skip(layering.self_loop_blocks.len())
+                    .take(12)
+                    .map(|&b| name(b))
+                    .collect::<Vec<_>>()
+            );
+        }
 
         Design {
             program,

@@ -149,6 +149,13 @@ fn main() {
         program.sig_stride,
         program.mem_stride
     );
+    println!(
+        "prune-tables: has_cycle={} layer_blocks={} max_layer={} reads={}",
+        program.has_comb_cycle,
+        program.layer_blocks.len(),
+        program.max_comb_layer,
+        program.block_reads.len()
+    );
 
     // init image: pack each signal's time-zero value into its image slot at
     // `signals[i].offset`, filling `words` little-endian u32 chunks. The

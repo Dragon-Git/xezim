@@ -483,6 +483,11 @@ fn kernel_matches_reference_on_random_programs() {
             four_state: false,
         settle_order: Vec::new(),
         has_comb_cycle: false,
+        layer_block_offs: Vec::new(),
+        layer_blocks: Vec::new(),
+        block_reads_offs: Vec::new(),
+        block_reads: Vec::new(),
+        max_comb_layer: 0,
         };
         program.finalize();
         let init: Vec<u32> = (0..n_sigs)
@@ -547,6 +552,11 @@ fn fault_status_and_cycles_persist_across_chunks() {
         four_state: false,
     settle_order: Vec::new(),
     has_comb_cycle: false,
+    layer_block_offs: Vec::new(),
+    layer_blocks: Vec::new(),
+    block_reads_offs: Vec::new(),
+    block_reads: Vec::new(),
+    max_comb_layer: 0,
     };
     program.finalize();
     let init = vec![0u32];
@@ -697,6 +707,11 @@ fn wide_feature_program(width: u32) -> (ir::Program, Vec<u32>) {
         four_state: false,
     settle_order: Vec::new(),
     has_comb_cycle: false,
+    layer_block_offs: Vec::new(),
+    layer_blocks: Vec::new(),
+    block_reads_offs: Vec::new(),
+    block_reads: Vec::new(),
+    max_comb_layer: 0,
     };
     program.blocks[0].len = program.insns.len() as u32;
     program.finalize();
@@ -1003,6 +1018,11 @@ fn wide_random_programs_match_reference_on_both_kernels() {
                 four_state: false,
             settle_order: Vec::new(),
             has_comb_cycle: false,
+            layer_block_offs: Vec::new(),
+            layer_blocks: Vec::new(),
+            block_reads_offs: Vec::new(),
+            block_reads: Vec::new(),
+            max_comb_layer: 0,
             };
             program.blocks[0].len = program.insns.len() as u32;
             program.finalize();
@@ -1061,6 +1081,11 @@ fn wide_range_fill_matches_reference_on_both_kernels() {
             four_state: false,
         settle_order: Vec::new(),
         has_comb_cycle: false,
+        layer_block_offs: Vec::new(),
+        layer_blocks: Vec::new(),
+        block_reads_offs: Vec::new(),
+        block_reads: Vec::new(),
+        max_comb_layer: 0,
         };
         program.blocks[0].len = program.insns.len() as u32;
         program.finalize();
@@ -1970,6 +1995,11 @@ fn direct_program(
         four_state: false,
     settle_order: Vec::new(),
     has_comb_cycle: false,
+    layer_block_offs: Vec::new(),
+    layer_blocks: Vec::new(),
+    block_reads_offs: Vec::new(),
+    block_reads: Vec::new(),
+    max_comb_layer: 0,
     };
     program.finalize();
     program
@@ -2012,6 +2042,11 @@ fn direct_four_state_program(
         four_state: true,
     settle_order: Vec::new(),
     has_comb_cycle: false,
+    layer_block_offs: Vec::new(),
+    layer_blocks: Vec::new(),
+    block_reads_offs: Vec::new(),
+    block_reads: Vec::new(),
+    max_comb_layer: 0,
     };
     program.finalize();
     program
@@ -2058,6 +2093,11 @@ fn direct_four_state_packed_program(
         four_state: true,
     settle_order: Vec::new(),
     has_comb_cycle: false,
+    layer_block_offs: Vec::new(),
+    layer_blocks: Vec::new(),
+    block_reads_offs: Vec::new(),
+    block_reads: Vec::new(),
+    max_comb_layer: 0,
     };
     program.finalize();
     program
@@ -2144,6 +2184,11 @@ fn direct_four_state_wide_program(
         four_state: true,
     settle_order: Vec::new(),
     has_comb_cycle: false,
+    layer_block_offs: Vec::new(),
+    layer_blocks: Vec::new(),
+    block_reads_offs: Vec::new(),
+    block_reads: Vec::new(),
+    max_comb_layer: 0,
     };
     program.finalize();
     program
@@ -3760,6 +3805,11 @@ fn elem_program(
         four_state: false,
     settle_order: Vec::new(),
     has_comb_cycle: false,
+    layer_block_offs: Vec::new(),
+    layer_blocks: Vec::new(),
+    block_reads_offs: Vec::new(),
+    block_reads: Vec::new(),
+    max_comb_layer: 0,
     };
     program.finalize();
     program
@@ -3803,6 +3853,11 @@ fn wide_elem_program(
         four_state: false,
     settle_order: Vec::new(),
     has_comb_cycle: false,
+    layer_block_offs: Vec::new(),
+    layer_blocks: Vec::new(),
+    block_reads_offs: Vec::new(),
+    block_reads: Vec::new(),
+    max_comb_layer: 0,
     };
     program.finalize();
     program
@@ -3858,6 +3913,11 @@ fn packed_program(
         four_state: false,
     settle_order: Vec::new(),
     has_comb_cycle: false,
+    layer_block_offs: Vec::new(),
+    layer_blocks: Vec::new(),
+    block_reads_offs: Vec::new(),
+    block_reads: Vec::new(),
+    max_comb_layer: 0,
     };
     program.finalize();
     program.validate().expect("packed program metadata");
@@ -3908,6 +3968,11 @@ fn wide_packed_program(
         four_state: false,
     settle_order: Vec::new(),
     has_comb_cycle: false,
+    layer_block_offs: Vec::new(),
+    layer_blocks: Vec::new(),
+    block_reads_offs: Vec::new(),
+    block_reads: Vec::new(),
+    max_comb_layer: 0,
     };
     program.finalize();
     program.validate().expect("wide packed program metadata");
@@ -3961,6 +4026,11 @@ fn wide_four_state_packed_program(
         four_state: true,
     settle_order: Vec::new(),
     has_comb_cycle: false,
+    layer_block_offs: Vec::new(),
+    layer_blocks: Vec::new(),
+    block_reads_offs: Vec::new(),
+    block_reads: Vec::new(),
+    max_comb_layer: 0,
     };
     program.finalize();
     program
@@ -4745,6 +4815,11 @@ fn packed_ram_multiple_segments_remain_isolated_on_memory() {
         four_state: false,
     settle_order: Vec::new(),
     has_comb_cycle: false,
+    layer_block_offs: Vec::new(),
+    layer_blocks: Vec::new(),
+    block_reads_offs: Vec::new(),
+    block_reads: Vec::new(),
+    max_comb_layer: 0,
     };
     program.finalize();
     program
@@ -6194,6 +6269,11 @@ fn topo_reversed_block_order_settle_matches_legacy() {
         four_state: false,
         settle_order: Vec::new(),
         has_comb_cycle: false,
+    layer_block_offs: Vec::new(),
+    layer_blocks: Vec::new(),
+    block_reads_offs: Vec::new(),
+    block_reads: Vec::new(),
+    max_comb_layer: 0,
     };
     p.finalize();
     let layering = layer::build(&p);

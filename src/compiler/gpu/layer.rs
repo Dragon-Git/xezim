@@ -50,6 +50,26 @@ pub struct Layering {
     /// A comb read-write self-loop or signal-level pseudo-cycle exists: the
     /// settle loop must keep its iterative fallback passes.
     pub has_cycle: bool,
+    /// Comb blocks taking part in the cycle: read-write self-loops plus the
+    /// strongly-connected members left after Kahn. Empty when acyclic.
+    pub cycle_blocks: Vec<u32>,
+    /// Comb blocks that read and write the same signal (subset of
+    /// `cycle_blocks` when has_cycle, else still reported for diagnostics).
+    pub self_loop_blocks: Vec<u32>,
+    /// Per-block topological layer (0 for clocked blocks; all zeros on cycle
+    /// fallback, where the wavefront tables stay empty and pruning is off).
+    pub block_layer: Vec<u32>,
+    /// Number of comb layers (wavefront pass count); 0 on cycle fallback.
+    pub max_comb_layer: u32,
+    /// CSR: comb blocks grouped by layer. Layer L's comb block ids (in
+    /// block-id order) are `layer_blocks[offs[L]..offs[L+1]]`. Empty on
+    /// cycle fallback.
+    pub layer_block_offs: Vec<u32>,
+    pub layer_blocks: Vec<u32>,
+    /// CSR: per-block signal-plane read set; clocked blocks hold empty
+    /// ranges. Empty on cycle fallback.
+    pub block_reads_offs: Vec<u32>,
+    pub block_reads: Vec<u32>,
 }
 
 /// Signal-id range an element descriptor addresses, or `None` for packed RAM
@@ -242,6 +262,14 @@ pub fn build(program: &Program) -> Layering {
         return Layering {
             order: Vec::new(),
             has_cycle: false,
+            cycle_blocks: Vec::new(),
+            self_loop_blocks: Vec::new(),
+            block_layer: vec![0; program.blocks.len()],
+            max_comb_layer: 0,
+            layer_block_offs: vec![0],
+            layer_blocks: Vec::new(),
+            block_reads_offs: vec![0; program.blocks.len() + 1],
+            block_reads: Vec::new(),
         };
     }
 
@@ -266,10 +294,14 @@ pub fn build(program: &Program) -> Layering {
     // Dependency edges: A -> B when comb A writes a signal comb B reads.
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n_comb];
     let mut indeg = vec![0u32; n_comb];
-    let has_cycle = comb_writes
+    let self_loop_blocks: Vec<u32> = comb_writes
         .iter()
         .zip(&comb_reads)
-        .any(|(w, r)| w.iter().any(|s| r.contains(s)));
+        .enumerate()
+        .filter(|(_, (w, r))| w.iter().any(|s| r.contains(s)))
+        .map(|(i, _)| comb[i] as u32)
+        .collect();
+    let has_cycle = !self_loop_blocks.is_empty();
     for (bpos, reads) in comb_reads.iter().enumerate() {
         for &s in reads {
             if let Some(ws) = writers_of.get(&s) {
@@ -309,9 +341,23 @@ pub fn build(program: &Program) -> Layering {
         frontier = next;
     }
     if processed < n_comb {
+        let scc: Vec<u32> = comb
+            .iter()
+            .zip(indeg.iter())
+            .filter(|(_, d)| **d > 0)
+            .map(|(&b, _)| b as u32)
+            .collect();
         return Layering {
             order: comb.iter().map(|&b| b as u32).collect(),
             has_cycle: true,
+            cycle_blocks: scc,
+            self_loop_blocks,
+            block_layer: vec![0; program.blocks.len()],
+            max_comb_layer: 0,
+            layer_block_offs: vec![0],
+            layer_blocks: Vec::new(),
+            block_reads_offs: vec![0; program.blocks.len() + 1],
+            block_reads: Vec::new(),
         };
     }
 
@@ -361,9 +407,54 @@ pub fn build(program: &Program) -> Layering {
         .map(|(&b, &l)| (l, b as u32))
         .collect();
     order.sort_unstable();
+
+    // Wavefront pruning tables (valid only because the network is acyclic):
+    // comb blocks grouped by final layer, plus each comb block's read set as
+    // a flat CSR. `block_layer` indexes blocks directly (clocked = 0).
+    let max_comb_layer = *layer.iter().max().unwrap_or(&0) + 1;
+    let mut layer_block_offs = vec![0u32; max_comb_layer as usize + 1];
+    for &l in &layer {
+        layer_block_offs[l as usize + 1] += 1;
+    }
+    for w in 1..layer_block_offs.len() {
+        layer_block_offs[w] += layer_block_offs[w - 1];
+    }
+    let mut layer_blocks = vec![0u32; n_comb];
+    {
+        let mut cursor = layer_block_offs.clone();
+        for (pos, &b) in comb.iter().enumerate() {
+            let l = layer[pos] as usize;
+            layer_blocks[cursor[l] as usize] = b as u32;
+            cursor[l] += 1;
+        }
+    }
+    let mut block_reads = Vec::new();
+    let mut block_reads_offs = Vec::with_capacity(program.blocks.len() + 1);
+    block_reads_offs.push(0u32);
+    let mut ci = 0usize;
+    for bi in 0..program.blocks.len() {
+        if ci < comb.len() && comb[ci] == bi {
+            block_reads.extend(comb_reads[ci].iter().copied());
+            ci += 1;
+        }
+        block_reads_offs.push(block_reads.len() as u32);
+    }
+    let mut block_layer = vec![0u32; program.blocks.len()];
+    for (&b, &l) in comb.iter().zip(&layer) {
+        block_layer[b] = l;
+    }
+
     Layering {
         order: order.into_iter().map(|(_, b)| b).collect(),
         has_cycle,
+        cycle_blocks: self_loop_blocks.clone(),
+        self_loop_blocks,
+        block_layer,
+        max_comb_layer,
+        layer_block_offs,
+        layer_blocks,
+        block_reads_offs,
+        block_reads,
     }
 }
 
@@ -409,6 +500,11 @@ mod tests {
             four_state: false,
             settle_order: Vec::new(),
             has_comb_cycle: false,
+            layer_block_offs: Vec::new(),
+            layer_blocks: Vec::new(),
+            block_reads_offs: Vec::new(),
+            block_reads: Vec::new(),
+            max_comb_layer: 0,
         };
         p.finalize();
         p

@@ -700,6 +700,49 @@ single corpus RTL failure (`vpi_control(vpiFinish) did not end the run`)
 that never reproduced across three corpus reruns and two further full-suite
 runs (all 108/108). Root cause unknown; watch for recurrence.
 
+### 2.4.6 Active-block pruning: wavefront settle, and the Ibex signal-level cycle wall
+
+`layer::build` now also emits wavefront pruning tables: comb blocks grouped
+by topological layer (`layer_blocks` CSR) plus each comb block's
+signal-plane read set (`block_reads` CSR). The refcpu settle becomes a
+per-layer wavefront: a block executes only when one of its read signals
+carries a dirty bit (`mark_dirty` is called at every plane-write site after
+the value actually differs — `store_sig`/`store_sig_xz`, `WStore`,
+`BitStoreDyn`/`RangeStoreDyn`, the wide/narrow range-store and fill helpers,
+`commit_nba` value and X/Z commits, and pokes), and every block fires at
+most once per settle (acyclic networks guarantee its inputs are final by
+its layer). No full-plane snapshot is needed: a clear-then-rewrite block
+only dirties its signal when the net value differs. `XEZIM_NO_PRUNE`
+reverts to the layered full-block settle; `XEZIM_SETTLE_STATS` now reports
+the per-cycle executed-block count and ratio.
+
+Two correctness issues surfaced and were fixed during bring-up:
+
+1. **Time-zero comb outputs are unmaterialized.** The packed init image
+   carries CPU-side values for registers only; comb wires stay 0 until the
+   first evaluation, which the legacy full-block settle silently rebuilt on
+   every run. The wavefront (which skips unchanged blocks) exposed this:
+   cycle 0 now forces every comb block once.
+2. **Loop-bound mismatch** between `max_comb_layer` (a count) and the CSR
+   access, caught immediately by the differential suite.
+
+Suite: 108/108 with pruning on (every differential now exercises the
+wavefront). Hand-probing a mixed-width fixture confirmed pruned == legacy
+bit-for-bit after fix 1.
+
+**Ibex status: pruning is safely disabled there.** Cycle diagnostics show
+**10 read-write self-loop blocks** (`ALU_MAXU`, `INSN_JALR`, `RV32BNone`,
+`SETADDR_NONE`, `SwHashStartWhenShaDisabled`, … — constant/localparam-style
+wires reading their own signal) and **419 signal-level SCC members**
+(`PC_BOOT`, `PC_BP`, `PC_JUMP`, `PC_ERET`, `P6`/`P8`/`P12`, `PERMS_W`, … —
+PC-next candidate chains where disjoint bit ranges of shared signals alias
+into one cycle at signal granularity). The wavefront therefore falls back
+to the layered full-block settle (bit-identical to legacy, R still 1.000).
+Next lever: **word- or bit-granular read/write sets** so these alias cycles
+dissolve and pruning enables on real RTL; until then the wavefront is the
+correct and faster path only for designs without signal-level cycles.
+
+
 
 ## 3. Correctness evidence
 

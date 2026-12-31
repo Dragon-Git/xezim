@@ -496,6 +496,18 @@ pub struct Program {
     /// one-pass settle is impossible: `settle_order` is block-id sorted and
     /// the settle loop keeps its iterative fallback passes.
     pub has_comb_cycle: bool,
+    /// Wavefront pruning tables, empty when layering is unavailable (cycle
+    /// fallback): comb blocks grouped by topological layer
+    /// (`layer_blocks[layer_block_offs[L]..layer_block_offs[L + 1]]`) and
+    /// each comb block's signal-plane read set
+    /// (`block_reads[block_reads_offs[b]..block_reads_offs[b + 1]]`,
+    /// clocked blocks hold empty ranges). A block executes in layer L only
+    /// when one of its read signals carries a dirty bit.
+    pub layer_block_offs: Vec<u32>,
+    pub layer_blocks: Vec<u32>,
+    pub block_reads_offs: Vec<u32>,
+    pub block_reads: Vec<u32>,
+    pub max_comb_layer: u32,
 }
 
 impl Program {
@@ -833,6 +845,11 @@ mod tests {
             four_state: false,
             settle_order: Vec::new(),
             has_comb_cycle: false,
+            layer_block_offs: Vec::new(),
+            layer_blocks: Vec::new(),
+            block_reads_offs: Vec::new(),
+            block_reads: Vec::new(),
+            max_comb_layer: 0,
         };
         program.finalize();
         assert_eq!(program.insn_words().len(), 2 * INSN_WORDS);
