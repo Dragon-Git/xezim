@@ -106,8 +106,45 @@ struct Gpu {
 /// workgroup size; a miss builds the full chain once, a hit reuses the cached
 /// [`PlacedPipeline`]. Cloned through `Arc` so batch-side references outlive the
 /// cache guard.
+/// Per-design thread-private array layout for the device-memory kernel.
+/// Metal budgets a fixed thread stack, so array lengths are specialized from
+/// the actual program instead of fixed: designs that fit stage their narrow
+/// register window privately; larger designs transparently stay on the lane
+/// storage bank, so there is no hard design-size limit.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MemPrivateLayout {
+    oldw_words: u32,
+    private_regs_words: u32,
+    private_regs: u32,
+}
+
+/// Conservative per-thread private budget (20 KiB of u32 words), leaving
+/// headroom for Metal's ~32 KiB compute stack and local temporaries.
+const MEM_PRIVATE_STACK_BUDGET_WORDS: u32 = 5120;
+
+fn mem_private_layout(program: &Program) -> MemPrivateLayout {
+    let oldw_words = program.reg_words.max(1);
+    let fixed = 2u32.saturating_mul(oldw_words) + 1024;
+    let avail = MEM_PRIVATE_STACK_BUDGET_WORDS.saturating_sub(fixed);
+    let fits = program.num_regs > 0 && program.num_regs <= avail;
+    // Metal's dynamically indexed thread-private arrays fall back to
+    // thread-local memory, which measured slower than the lane storage bank on
+    // Ibex (5.37 vs 4.98 ms/cycle with an exact-sized 621-word array; 5.19
+    // ms/cycle with a 4096-word array). Stage narrow registers on storage by
+    // default; XEZIM_PRIVATE_REGS opts into the private path for experiments.
+    // Designs that exceed the stack budget always stay on storage, so there is
+    // no fixed design-size limit.
+    let private_regs = u32::from(fits && std::env::var_os("XEZIM_PRIVATE_REGS").is_some());
+    let private_regs_words = if fits { program.num_regs } else { 1 };
+    MemPrivateLayout {
+        oldw_words,
+        private_regs_words,
+        private_regs,
+    }
+}
+
 struct PipelineCache {
-    slots: HashMap<(Placement, u32), Option<Arc<PlacedPipeline>>>,
+    slots: HashMap<(Placement, u32, MemPrivateLayout), Option<Arc<PlacedPipeline>>>,
 }
 
 struct PlacedPipeline {
@@ -122,8 +159,9 @@ impl PipelineCache {
         &mut self,
         placement: Placement,
         workgroup: u32,
+        layout: MemPrivateLayout,
     ) -> &mut Option<Arc<PlacedPipeline>> {
-        self.slots.entry((placement, workgroup)).or_insert(None)
+        self.slots.entry((placement, workgroup, layout)).or_insert(None)
     }
 }
 
@@ -248,6 +286,7 @@ struct Params {
     d_active_seen: u32,
     d_layer_len: u32,
     d_layer_blocks: u32,
+    private_regs: u32,
 }
 
 /// Outcome of one lane after the chunked run finished.
@@ -728,8 +767,17 @@ pub fn run_batch_with_commands_and_workgroup(
     // and the bind group are still created below per dispatch. The `pipeline`
     // timing covers only a cache miss, so the cold sample still shows one-off
     // pipeline creation.
+    let layout = if placement == Placement::Memory {
+        mem_private_layout(program)
+    } else {
+        MemPrivateLayout {
+            oldw_words: 1,
+            private_regs_words: 1,
+            private_regs: 0,
+        }
+    };
     let workgroup_marker = format!("@workgroup_size({workgroup})");
-    let wgsl_source = placement
+    let mut wgsl_source = placement
         .source()
         .replacen("@workgroup_size(64)", &workgroup_marker, 1);
     if !wgsl_source.contains(&workgroup_marker) {
@@ -738,12 +786,24 @@ pub fn run_batch_with_commands_and_workgroup(
             placement.label()
         )));
     }
+    if placement == Placement::Memory {
+        if !wgsl_source.contains("@XEZIM_OLDW_WORDS@")
+            || !wgsl_source.contains("@XEZIM_PRIVATE_REGS@")
+        {
+            return Err(GpuError::Shader(
+                "private-array specialization markers not found in Memory kernel".into(),
+            ));
+        }
+        wgsl_source = wgsl_source
+            .replace("@XEZIM_OLDW_WORDS@", &layout.oldw_words.to_string())
+            .replace("@XEZIM_PRIVATE_REGS@", &layout.private_regs_words.to_string());
+    }
     let pipeline_start = Instant::now();
     // The cached objects live on the `'static` device Gpu; an `Arc` clone
     // carries the handle out of the mutex guard instead of borrowing through it.
     let (cached, pipeline_hit): (Arc<PlacedPipeline>, bool) = {
         let mut cache = g.pipelines.lock().expect("pipeline cache lock");
-        match cache.slot(placement, workgroup) {
+        match cache.slot(placement, workgroup, layout) {
             Some(cached) => (cached.clone(), true),
             slot @ None => {
             let module = g.device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1428,6 +1488,7 @@ pub fn run_batch_with_commands_and_workgroup(
             d_active_seen,
             d_layer_len,
             d_layer_blocks,
+            private_regs: layout.private_regs,
         };
         g.queue
             .write_buffer(&param_buf, 0, bytemuck::bytes_of(&params));

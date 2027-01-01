@@ -142,12 +142,15 @@ fn main() {
     );
     let program = &design.program;
     println!(
-        "program: {} blocks ({} clocked), {} insns, sig_stride={}, mem_stride={}",
+        "program: {} blocks ({} clocked), {} insns, sig_stride={}, mem_stride={}, n_regs={}, reg_words={}, nba_cap={}",
         program.blocks.len(),
         program.clocked_blocks().count(),
         program.insns.len(),
         program.sig_stride,
-        program.mem_stride
+        program.mem_stride,
+        program.num_regs,
+        program.reg_words,
+        program.nba_cap
     );
     println!(
         "prune-tables: has_cycle={} layer_blocks={} max_layer={} reads={}",
@@ -231,10 +234,15 @@ fn main() {
         }
         return;
     }
+    let placement = if std::env::var_os("XEZIM_PLACEMENT").is_some() {
+        driver::Placement::Private
+    } else {
+        driver::Placement::Memory
+    };
     for rep in 0..3 {
         let t = Instant::now();
         let (batch, _info) = design
-            .run_batch_with(&[init.clone()], 1, run_cycles, 500, driver::Placement::Memory)
+            .run_batch_with(&[init.clone()], 1, run_cycles, 500, placement)
             .expect("gpu batch");
         let dt = t.elapsed();
         let o = &batch.lanes[0];
@@ -288,7 +296,7 @@ fn main() {
                 lanes,
                 tp_cycles,
                 500,
-                driver::Placement::Memory,
+                placement,
             )
             .expect("gpu batch");
         let dt = t.elapsed();
@@ -329,7 +337,7 @@ fn main() {
 
     // ---- final-state agreement ---------------------------------------------
     let (batch, _info) = design
-        .run_batch_with(&[init], 1, run_cycles, 500, driver::Placement::Memory)
+        .run_batch_with(&[init], 1, run_cycles, 500, placement)
         .expect("gpu batch");
     let gpu_words = batch.lane_signals(0).to_vec();
     let mut agree = 0usize;

@@ -24,8 +24,9 @@
 /// a cached program with a different version must be relowered.
 pub const ABI_VERSION: u32 = 18;
 
-/// Words per instruction record: `op` plus five operand words.
-pub const INSN_WORDS: usize = 6;
+/// Shader instruction record width: two 16-byte-aligned `vec4<u32>` words
+/// (`op, f0..f4` plus 2 padding words) for coalesced 128-bit loads.
+pub const INSN_WORDS: usize = 8;
 
 /// Maximum number of lanes the host will allocate in one batch by default.
 /// The actual limit is further bounded by adapter buffer limits.
@@ -530,6 +531,7 @@ impl Program {
         for insn in &self.insns {
             out.push(insn.op);
             out.extend_from_slice(&insn.f);
+            out.extend_from_slice(&[0u32; 2]);
         }
         out
     }
@@ -827,7 +829,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn insn_words_are_six_per_record() {
+    fn insn_words_are_eight_per_record() {
         let mut program = Program {
             insns: vec![
                 Insn::new(Op::Halt, [0; 5]),
@@ -870,7 +872,10 @@ mod tests {
             word_readers: Vec::new(),
         };
         program.finalize();
-        assert_eq!(program.insn_words().len(), 2 * INSN_WORDS);
+        let words = program.insn_words();
+        assert_eq!(words.len(), 2 * INSN_WORDS);
+        assert_eq!(&words[6..11], &[1, 1, 7, 0, 0]);
+        assert_eq!(&words[14..16], &[0, 0]);
         assert_eq!(program.block_words().len(), 6);
         assert_eq!(program.sig_widths(), vec![8]);
     }

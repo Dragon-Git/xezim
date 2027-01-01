@@ -73,8 +73,8 @@ struct Params {
 @group(0) @binding(25) var<storage, read_write> prune_dirty: array<u32>;
 // Layered-settle snapshot planes: [snap | snap_x] per lane, sig_stride each.
 @group(0) @binding(26) var<storage, read_write> settle_snap: array<u32>;
-// INSN_WORDS words per record: op, f0..f4.
-@group(0) @binding(1) var<storage, read> insns: array<u32>;
+// Eight u32 per instruction: two 16-byte-aligned vec4 loads (op, f0..f4, pad).
+@group(0) @binding(1) var<storage, read> insns: array<vec4<u32>>;
 // Six words per block: start, len, kind, clock_sig, edge, reset event.
 @group(0) @binding(2) var<storage, read> blocks: array<u32>;
 // Architectural state, lane-major signal word image.
@@ -292,26 +292,32 @@ fn sxset(i: u32, v: u32) {
 fn sset(i: u32, v: u32) {
     let old = S[i];
     if (old != v) {
-        snap_touch(i, old);
+        note_write(i, old);
         S[i] = v;
-        mark_dirty(i);
     }
 }
-// Dirty-word snapshot: the first value change of a plane word within the
-// current settle pass saves its pre-pass value into settle_snap and marks the
-// word in a per-lane touched bitmap; the net-change check scans only touched
-// words instead of copying and comparing the whole signal plane.
-fn snap_touch(idx: u32, old: u32) {
-    if (P.n_prune != 0u) {
-        let sbase = lane * P.dirty_stride + 2u * P.dirty_words;
-        let w = idx / 32u;
-        let bit = 1u << (idx % 32u);
-        let cur = prune_dirty[sbase + w];
-        if ((cur & bit) == 0u) {
-            prune_dirty[sbase + w] = cur | bit;
-            settle_snap[lane * P.sig_stride * 2u + idx] = old;
+// Combined dirty-word snapshot + sparse event record (see shader_mem.wgsl).
+fn note_write(idx: u32, old: u32) {
+    if (P.n_prune == 0u) { return; }
+    let dbase = lane * P.dirty_stride;
+    let w = idx / 32u;
+    let bit = 1u << (idx % 32u);
+    let sbase = dbase + 2u * P.dirty_words;
+    let touched = prune_dirty[sbase + w];
+    if ((touched & bit) == 0u) {
+        prune_dirty[sbase + w] = touched | bit;
+        settle_snap[lane * P.sig_stride * 2u + idx] = old;
+    }
+    let cur = prune_dirty[dbase + w];
+    if ((cur & bit) == 0u) {
+        prune_dirty[dbase + w] = cur | bit;
+        let len = prune_dirty[dbase + P.d_dirty_len];
+        if (len < P.sig_stride) {
+            prune_dirty[dbase + P.d_dirty_list + len] = idx;
+            prune_dirty[dbase + P.d_dirty_len] = len + 1u;
         }
     }
+    round_changed = 1u;
 }
 fn snap_net() -> u32 {
     let sbase = lane * P.dirty_stride + 2u * P.dirty_words;
@@ -1228,13 +1234,15 @@ fn run_block(bi: u32) -> u32 {
             fault_pc = p;
             return ST_DIVERGED;
         }
-        let ip = (start + p) * 6u;
-        let op = insns[ip];
-        let f0 = insns[ip + 1u];
-        let f1 = insns[ip + 2u];
-        let f2 = insns[ip + 3u];
-        let f3 = insns[ip + 4u];
-        let f4 = insns[ip + 5u];
+        let ip = (start + p) * 2u;
+        let i0 = insns[ip];
+        let i1 = insns[ip + 1u];
+        let op = i0.x;
+        let f0 = i0.y;
+        let f1 = i0.z;
+        let f2 = i0.w;
+        let f3 = i1.x;
+        let f4 = i1.y;
         var np = p + 1u;
         switch op {
             case OP_HALT: {
@@ -2794,7 +2802,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // layer writes can dirty lower-layer signals that must wake
                 // blocks on the next outer round. Replay from cursor 0.
             }
-            for (var w: u32 = 0u; w < P.dirty_stride; w = w + 1u) { prune_dirty[dbase + w] = 0u; }
+            // Only bitmaps and length counters need clearing (see shader_mem).
+            for (var w: u32 = 0u; w < 2u * P.dirty_words; w = w + 1u) {
+                prune_dirty[dbase + w] = 0u;
+            }
+            prune_dirty[dbase + P.d_dirty_len] = 0u;
+            for (var w: u32 = 0u; w < P.active_seen_words; w = w + 1u) {
+                prune_dirty[dbase + P.d_active_seen + w] = 0u;
+            }
+            for (var l: u32 = 0u; l < P.max_comb_layer; l = l + 1u) {
+                prune_dirty[dbase + P.d_layer_len + l] = 0u;
+            }
 
         } else {
         // Layered settle: n_comb > 0 runs comb blocks in topological order

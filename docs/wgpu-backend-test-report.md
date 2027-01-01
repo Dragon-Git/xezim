@@ -941,6 +941,46 @@ per-block read-set scans, the dominant cost is block execution itself
 (~2422 executed instructions/cycle plus per-word `snap_touch`/`mark_dirty`).
 Cumulative gain since wavefront enablement: 15.60 -> 4.78 ms/cycle (3.26×).
 
+### 2.4.12 Design-specialized private arrays and targeted per-cycle clear
+
+Dynamic opcode profiling over 200 Ibex cycles (641,588 executed instructions,
+3208/cycle) showed `Const` 21.3%, `LoadSig` 8.5%, `Store` 8.2%, `BrFalse` 6.4%,
+`Range` 6.3%, `Jmp` 3.8%, `ElemStore` 3.5%. Two follow-up changes were tested:
+
+* Instruction records padded from 6 to 8 `u32` (`INSN_WORDS = 8`) so both
+  kernels fetch them as two aligned `vec4<u32>` loads, and `snap_touch` +
+  `mark_dirty` merged into `note_write` on every value-changing plane write.
+  20000-cycle result: 4.767 ms/cycle vs 4.78 ms/cycle (within noise) —
+  fetch coalescing and snapshot bitmap updates were not the bottleneck.
+* The Memory kernel's thread-private array lengths are now **specialized from
+  the design** (`@XEZIM_OLDW_WORDS@` = `program.reg_words`,
+  `@XEZIM_PRIVATE_REGS@` = `program.num_regs` when it fits a 20 KiB private
+  stack budget), with the pipeline cache key including the specialization.
+  Designs exceeding the budget transparently stay on the lane storage bank;
+  no fixed register/signal upper bound rejects large designs. Measured on
+  Metal, a dynamically indexed private register array is slower than the
+  storage bank (5.37 ms/cycle at 200 cycles with an exact-sized 621-word
+  array; 5.19 ms/cycle with a 4096-word array), so `P.private_regs` defaults
+  to 0 and `XEZIM_PRIVATE_REGS=1` opts into the private path for experiments.
+* Targeted per-cycle clear: the end-of-cycle loop previously zeroed the entire
+  `dirty_stride` (~10,192 words/lane on Ibex); the sparse dirty-word list and
+  per-layer active block lists are bounded by their length counters, so only
+  the two bitmaps and the bitmaps/length counters used for event dispatch are
+  cleared (~565 words, 18× fewer writes).
+
+Measured (release, Ibex hello, Memory placement, 20000 cycles):
+
+| | previous (sparse dispatch) | this version | speedup |
+|---|---|---|---|
+| GPU single lane (3 runs) | 4.78 ms/cycle | **4.474 ms/cycle** (89.48 s) | **1.065×** |
+| GPU 8 lanes × 1000 cycles | 4.952 s | 4.642 s | 1.067× |
+| GPU 64 lanes × 1000 cycles | 5.486 s | 5.197 s | 1.056× |
+| refcpu | 0.61 ms/cycle | 0.61 ms/cycle (12.18 s) | 1.00× |
+
+All three GPU runs and refcpu `status=0` at `stop_cycle=20000`; 108/108
+differential suite (both placements) and 6/6 layer tests pass. Cumulative gain
+since wavefront enablement: 15.60 -> 4.47 ms/cycle (3.49×).
+
 
 ## 3. Correctness evidence
 

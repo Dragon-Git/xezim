@@ -47,10 +47,12 @@ struct Params {
     d_active_seen: u32,
     d_layer_len: u32,
     d_layer_blocks: u32,
+    private_regs: u32,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
-@group(0) @binding(1) var<storage, read> insns: array<u32>;
+// Eight u32 per instruction: two 16-byte-aligned vec4 loads (op, f0..f4, pad).
+@group(0) @binding(1) var<storage, read> insns: array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read> blocks: array<u32>;
 @group(0) @binding(3) var<storage, read_write> sigs: array<u32>;
 @group(0) @binding(4) var<storage, read_write> regs: array<u32>;
@@ -210,7 +212,9 @@ const ST_NBA_OVERFLOW: u32 = 3u;
 const ST_DIVERGED: u32 = 4u;
 const ST_FINISH: u32 = 5u;
 
-const MAX_WREG_WORDS: u32 = 256u;
+// Specialized per program by the driver from the design's actual wide-bank
+// word count; no fixed upper bound on the design.
+const MAX_WREG_WORDS: u32 = @XEZIM_OLDW_WORDS@u;
 const PACKED_FLAG: u32 = 0x80000000u;
 const PACKED_SEG_MASK: u32 = 0x7Fu;
 const PACKED_SLOT_MASK: u32 = 0xFFFFFFu;
@@ -232,6 +236,12 @@ var<private> fault_pc: u32;
 var<private> fail_n: u32;
 var<private> oldw: array<u32, MAX_WREG_WORDS>;
 var<private> oldx: array<u32, MAX_WREG_WORDS>;
+// Narrow register window staged in thread-private storage when the design
+// fits the private stack budget; the driver specializes the array length to
+// `program.num_regs` and clears `P.private_regs` for larger designs so they
+// transparently stay on the lane storage bank.
+const MEM_PRIVATE_REGS: u32 = @XEZIM_PRIVATE_REGS@u;
+var<private> R: array<u32, MEM_PRIVATE_REGS>;
 
 fn entry_words() -> u32 {
     return select(3u, 1u + 2u * P.reg_words, P.reg_words > 0u);
@@ -290,26 +300,36 @@ fn sset(i: u32, v: u32) {
     let base = lane * P.sig_stride;
     let old = sigs[base + i];
     if (old != v) {
-        snap_touch(i, old);
+        note_write(i, old);
         sigs[base + i] = v;
-        mark_dirty(i);
     }
 }
-// Dirty-word snapshot: the first value change of a plane word within the
-// current settle pass saves its pre-pass value into settle_shadow and marks
-// the word in a per-lane touched bitmap. The net-change check then scans only
-// touched words instead of copying and comparing the whole signal plane.
-fn snap_touch(idx: u32, old: u32) {
-    if (P.n_prune != 0u) {
-        let sbase = lane * P.dirty_stride + 2u * P.dirty_words;
-        let w = idx / 32u;
-        let bit = 1u << (idx % 32u);
-        let cur = prune_dirty[sbase + w];
-        if ((cur & bit) == 0u) {
-            prune_dirty[sbase + w] = cur | bit;
-            settle_shadow[lane * P.sig_stride + idx] = old;
+// Combined dirty-word snapshot + sparse event record. The first value change
+// of a plane word within the current settle pass saves its pre-pass value into
+// settle_shadow and marks it in the touched bitmap; the word is also appended
+// once to the sparse dirty-word list for event dispatch. Both bitmaps share
+// the same (word, bit) address, so one call handles both with one base calc.
+fn note_write(idx: u32, old: u32) {
+    if (P.n_prune == 0u) { return; }
+    let dbase = lane * P.dirty_stride;
+    let w = idx / 32u;
+    let bit = 1u << (idx % 32u);
+    let sbase = dbase + 2u * P.dirty_words;
+    let touched = prune_dirty[sbase + w];
+    if ((touched & bit) == 0u) {
+        prune_dirty[sbase + w] = touched | bit;
+        settle_shadow[lane * P.sig_stride + idx] = old;
+    }
+    let cur = prune_dirty[dbase + w];
+    if ((cur & bit) == 0u) {
+        prune_dirty[dbase + w] = cur | bit;
+        let len = prune_dirty[dbase + P.d_dirty_len];
+        if (len < P.sig_stride) {
+            prune_dirty[dbase + P.d_dirty_list + len] = idx;
+            prune_dirty[dbase + P.d_dirty_len] = len + 1u;
         }
     }
+    round_changed = 1u;
 }
 fn snap_net() -> u32 {
     let sbase = lane * P.dirty_stride + 2u * P.dirty_words;
@@ -349,10 +369,15 @@ fn mark_dirty(idx: u32) {
     }
 }
 fn rget(i: u32) -> u32 {
+    if (P.private_regs != 0u) { return R[i]; }
     return regs[lane * P.n_regs + i];
 }
 fn rset(i: u32, v: u32) {
-    regs[lane * P.n_regs + i] = v;
+    if (P.private_regs != 0u) {
+        R[i] = v;
+    } else {
+        regs[lane * P.n_regs + i] = v;
+    }
 }
 fn wget(r: u32, word: u32) -> u32 {
     return wregs[lane * (P.n_regs * P.reg_words) + w_off(r) + word];
@@ -1560,13 +1585,15 @@ fn run_block(bi: u32) -> u32 {
             fault_pc = p;
             return ST_DIVERGED;
         }
-        let ip = (start + p) * 6u;
-        let op = insns[ip];
-        let f0 = insns[ip + 1u];
-        let f1 = insns[ip + 2u];
-        let f2 = insns[ip + 3u];
-        let f3 = insns[ip + 4u];
-        let f4 = insns[ip + 5u];
+        let ip = (start + p) * 2u;
+        let i0 = insns[ip];
+        let i1 = insns[ip + 1u];
+        let op = i0.x;
+        let f0 = i0.y;
+        let f1 = i0.z;
+        let f2 = i0.w;
+        let f3 = i1.x;
+        let f4 = i1.y;
         var np = p + 1u;
         switch op {
             case OP_HALT: {
@@ -3012,7 +3039,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // layer writes can dirty lower-layer signals that must wake
                 // blocks on the next outer round. Replay from cursor 0.
             }
-            for (var w: u32 = 0u; w < P.dirty_stride; w = w + 1u) { prune_dirty[dbase + w] = 0u; }
+            // Only bitmaps and length counters need clearing: the sparse
+            // dirty-word list and per-layer active block lists are bounded by
+            // their lengths, so clearing all ~10k words of dirty_stride per
+            // cycle was pure overhead.
+            for (var w: u32 = 0u; w < 2u * P.dirty_words; w = w + 1u) {
+                prune_dirty[dbase + w] = 0u;
+            }
+            prune_dirty[dbase + P.d_dirty_len] = 0u;
+            for (var w: u32 = 0u; w < P.active_seen_words; w = w + 1u) {
+                prune_dirty[dbase + P.d_active_seen + w] = 0u;
+            }
+            for (var l: u32 = 0u; l < P.max_comb_layer; l = l + 1u) {
+                prune_dirty[dbase + P.d_layer_len + l] = 0u;
+            }
 
         } else {
         // Layered settle: n_comb > 0 runs comb blocks in topological order
