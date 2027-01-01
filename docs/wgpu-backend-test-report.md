@@ -780,6 +780,53 @@ Suite: 108/108 with bit-granular pruning on. Remaining lever for the GPU
 side: kernel (WGSL) adoption of the wavefront tables (the kernels still run
 the layered full-block settle), plus layer-loop scan cost tuning.
 
+### 2.4.8 WGSL kernels adopt the wavefront tables
+
+Both kernels now implement the same wavefront settle as refcpu:
+
+* **Writes route through centralized setters.** Memory kernel: `sset`/
+  `sxset` gained a value compare and call `mark_dirty(plane_word)` (one bit
+  per plane word in a per-lane dirty bitmap pair `dirty | dirty_next`,
+  binding 25). Private kernel: a new `sset` wraps `S[i]` and every direct
+  `S[...] =` write site was converted to it; `sxset` compares the mask
+  plane. `mark_dirty` no-ops when `n_prune == 0`.
+* **Packed tables.** The six read-only pruning tables ride in one storage
+  buffer (binding 24) with segment offsets in Params — the WebGPU
+  per-stage buffer-binding limit (29 on this adapter) had no room for one
+  binding per table (7 new bindings vs 31 total). The dirty bitmap is
+  binding 25. Params gained `n_prune`, `max_comb_layer`, `dirty_words`,
+  `dirty_stride`, and six table offsets.
+* **Selective settle.** The wavefront runs in `wf_pass(llo, lhi, dbase,
+  first, always)` (extracted from `main` — Metal rejects compute functions
+  whose stack exceeds 32 KB and the Private kernel's private arrays were at
+  the brim; its layered-fallback snapshot arrays also moved to a storage
+  binding 26, which recovered 8 KB of stack).
+* **Net-change fixed point.** Convergence is judged on whole-plane deltas
+  via a shadow copy (settle_shadow / settle_snap), not on mark_dirty
+  events: a clear-then-rewrite block (mhpmevent pattern) fires mark_dirty
+  twice per execution but leaves the net plane unchanged — an event-based
+  convergence check never terminates on such blocks in the cycle layer.
+  Cycle members (the dedicated top layer) iterate in place until a pass is
+  net-zero; outer rounds repeat until a whole round is net-zero.
+  `n_prune` is forced off for four-state programs and XEZIM_NO_PRUNE /
+  XEZIM_NO_TOPO.
+
+Measured (release, Ibex hello, 20000 cycles, Memory placement):
+
+| | before wavefront | after wavefront | speedup |
+|---|---|---|---|
+| GPU single lane | 15.60 ms/cycle | **9.23 ms/cycle** | **1.69×** |
+| refcpu | 2.30 ms/cycle | **0.61 ms/cycle** | **3.8×** |
+
+GPU correctness: three runs all `status=0` at `stop_cycle=20000`; refcpu
+`status=0`; 64-lane probe `status lane0=0`. The GPU gain is far below the
+7.2× active-volume cut because convergence snapshots copy and compare the
+whole signal plane (sig_stride 8057) several times per cycle per lane —
+next optimization: dirty-word-level net-change tracking instead of full
+plane snapshots. Suite 108/108 (all Private/Memory differential tests run
+the wavefront path).
+
+
 
 
 

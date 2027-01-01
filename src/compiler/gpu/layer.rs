@@ -540,31 +540,15 @@ pub fn build(program: &Program) -> Layering {
         frontier = next;
     }
     debug_assert_eq!(processed, n_comb - cycle_member.iter().filter(|&&m| m).count());
-    // Cycle members: lowest layer strictly above every acyclic predecessor
-    // (0 when they only depend on clocked/poked state). Edges leaving cycle
-    // members impose no static constraint: their downstream readers re-run
-    // whenever the iterative propagation changes their inputs.
-    for a in 0..n_comb {
-        if cycle_member[a] {
-            continue;
-        }
-        for &b in &succ[a] {
-            if cycle_member[b] {
-                layer[b] = layer[b].max(layer[a] + 1);
-            }
-        }
-    }
 
-    // Joint fixed point: dependency constraints (acyclic reader strictly
-    // above its deepest acyclic writer) plus writer alignment (writers whose
-    // ranges overlap share one layer, preserving last-writer-wins by block
-    // id; a cycle member anchors the alignment — its layer is fixed and the
-    // competing acyclic writer is pulled up). The Kahn layers already
-    // satisfy every constraint; alignment lift and its downstream repair
-    // converge after a few passes.
+    // Joint fixed point over the acyclic blocks: dependency constraints
+    // (reader strictly above its deepest writer) plus writer alignment
+    // (writers whose ranges overlap share one layer, preserving
+    // last-writer-wins by block id). Cycle members do not participate —
+    // they all sit in one dedicated top layer and iterate in place.
     let align_pairs: Vec<(usize, usize)> = align_pairs
         .into_iter()
-        .filter(|&(a, b)| !(cycle_member[a] && cycle_member[b]))
+        .filter(|&(a, b)| !cycle_member[a] && !cycle_member[b])
         .collect();
     let mut guard = 0usize;
     loop {
@@ -586,27 +570,37 @@ pub fn build(program: &Program) -> Layering {
             }
         }
         for &(a, b) in &align_pairs {
-            if cycle_member[a] && !cycle_member[b] {
-                if layer[b] < layer[a] {
-                    layer[b] = layer[a];
-                    changed = true;
-                }
-            } else if cycle_member[b] && !cycle_member[a] {
-                if layer[a] < layer[b] {
-                    layer[a] = layer[b];
-                    changed = true;
-                }
-            } else {
-                let m = layer[a].max(layer[b]);
-                if layer[a] != m || layer[b] != m {
-                    layer[a] = m;
-                    layer[b] = m;
-                    changed = true;
-                }
+            let m = layer[a].max(layer[b]);
+            if layer[a] != m || layer[b] != m {
+                layer[a] = m;
+                layer[b] = m;
+                changed = true;
             }
         }
         if !changed {
             break;
+        }
+    }
+
+    // Cycle members: one dedicated top layer above every acyclic block. The
+    // executors iterate this last layer to a fixed point in place (each
+    // inner pass re-runs all cycle members and merges their stores before
+    // the next pass), which matches the delta-cycle settling of the
+    // event-driven scheduler; the outer wavefront rounds only shuttle values
+    // between the cycle core and the acyclic blocks around it.
+    let acyclic_layers = layer
+        .iter()
+        .enumerate()
+        .filter(|(p, _)| !cycle_member[*p])
+        .map(|(_, &l)| l)
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0);
+    if has_cycle {
+        for (pos, l) in layer.iter_mut().enumerate() {
+            if cycle_member[pos] {
+                *l = acyclic_layers;
+            }
         }
     }
 
@@ -820,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn self_loop_falls_back_to_block_order() {
+    fn self_loop_lands_in_the_top_cycle_layer() {
         let p = prog(
             vec![
                 (BlockKind::Clocked, vec![]),
@@ -831,7 +825,11 @@ mod tests {
         );
         let l = build(&p);
         assert!(l.has_cycle);
-        assert_eq!(l.order, vec![1, 2], "legacy block-id order");
+        assert_eq!(l.cycle_blocks, vec![1], "the latch is the cycle member");
+        // The acyclic block keeps layer 0; the cycle member is pushed to the
+        // dedicated top layer, where the executors iterate it in place.
+        assert_eq!(l.order, vec![2, 1]);
+        assert_eq!(l.max_comb_layer, 2);
     }
 
     #[test]

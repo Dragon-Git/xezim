@@ -38,12 +38,32 @@ struct Params {
     // Comb blocks in (topological layer, block id) order. 0 disables the
     // layered settle: the loop falls back to the legacy block-id order.
     n_comb: u32,
+    // 1 enables the wavefront settle (pruning tables + cycle-member
+    // iteration); 0 keeps the layered full-block settle.
+    n_prune: u32,
+    max_comb_layer: u32,
+    dirty_words: u32,
+    dirty_stride: u32,
+    // Segment offsets of the packed prune-tables buffer (binding 24).
+    t_layer_off: u32,
+    t_layer_blocks: u32,
+    t_reads_offs: u32,
+    t_reads: u32,
+    t_dyn_bits: u32,
+    t_cyc_bits: u32,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
 // Comb blocks in (topological layer, block id) order: executing the settle
 // loop in this order converges in one pass for acyclic comb networks.
 @group(0) @binding(23) var<storage, read> settle_order: array<u32>;
+// Wavefront pruning: all six read-only tables packed into one buffer
+// (segment offsets in Params), plus the per-lane dirty bitmap pair
+// (dirty + dirty_next, `dirty_stride` words per lane).
+@group(0) @binding(24) var<storage, read> tables: array<u32>;
+@group(0) @binding(25) var<storage, read_write> prune_dirty: array<u32>;
+// Layered-settle snapshot planes: [snap | snap_x] per lane, sig_stride each.
+@group(0) @binding(26) var<storage, read_write> settle_snap: array<u32>;
 // INSN_WORDS words per record: op, f0..f4.
 @group(0) @binding(1) var<storage, read> insns: array<u32>;
 // Six words per block: start, len, kind, clock_sig, edge, reset event.
@@ -222,6 +242,7 @@ var<private> WX: array<u32, MAX_WREG_WORDS>;
 var<private> NBAX: array<u32, MAX_NBA_WORDS>;
 var<private> lane: u32;
 var<private> changed: u32;
+var<private> round_changed: u32;
 var<private> nba_len: u32;
 var<private> overflow: u32;
 var<private> fault_pc: u32;
@@ -230,8 +251,7 @@ var<private> fail_n: u32;
 // snapshot is taken at the top of each settle pass and convergence is the
 // NET change, so a clear-then-rewrite block's intermediate stores cannot
 // fake progress (same fix as the Memory kernel's settle_shadow plane).
-var<private> SETTLE_SNAP: array<u32, 1024>;
-var<private> SETTLE_SNAP_X: array<u32, 1024>;
+
 
 fn entry_words() -> u32 {
     return select(3u, 1u + 2u * P.reg_words, P.reg_words > 0u);
@@ -255,7 +275,23 @@ fn sxget(i: u32) -> u32 {
     return SX[i];
 }
 fn sxset(i: u32, v: u32) {
-    if (four() != 0u) { SX[i] = v; }
+    if (four() != 0u && SX[i] != v) {
+        SX[i] = v;
+        mark_dirty(i);
+    }
+}
+fn sset(i: u32, v: u32) {
+    if (S[i] != v) {
+        S[i] = v;
+        mark_dirty(i);
+    }
+}
+fn mark_dirty(idx: u32) {
+    if (P.n_prune != 0u) {
+        let base = lane * P.dirty_stride + P.dirty_words;
+        prune_dirty[base + idx / 32u] = prune_dirty[base + idx / 32u] | (1u << (idx % 32u));
+        round_changed = 1u;
+    }
 }
 fn rxget(i: u32) -> u32 {
     if (four() == 0u) { return 0u; }
@@ -437,7 +473,7 @@ fn apply_pokes(global_cycle: u32) {
             let value = commands[base + 4u];
             let mask = commands[base + 5u];
             let idx = sig_off(signal) + word;
-            S[idx] = (S[idx] & ~mask) | (value & mask);
+            sset(idx, (S[idx] & ~mask) | (value & mask));
             sxset(idx, sxget(idx) & ~mask);
         }
     }
@@ -470,7 +506,7 @@ fn store_sig(sig: u32, val: u32, mask: u32) {
     let idx = sig_off(sig);
     let nv = val & mask;
     if (S[idx] != nv) {
-        S[idx] = nv;
+        sset(idx, nv);
         changed = 1u;
     }
 }
@@ -662,13 +698,13 @@ fn commit_nba() {
                 let live = S[off + word];
                 let pending = NBA[base + 1u + word];
                 let mask = NBA[nba_mask_base(base) + word];
-                S[off + word] = (live & ~mask) | (pending & mask);
+                sset(off + word, (live & ~mask) | (pending & mask));
             }
         } else {
             let live = S[off];
             let pending = NBA[base + 1u];
             let mask = NBA[nba_mask_base(base)];
-            S[off] = (live & ~mask) | (pending & mask);
+            sset(off, (live & ~mask) | (pending & mask));
         }
     }
     if (four() != 0u) {
@@ -883,18 +919,18 @@ fn wput_s(sig: u32, bit: u32, val: u32, live: u32) {
     if (bi == 0u) {
         let old = S[off + wi];
         let nv = (old & ~vmask) | v;
-        S[off + wi] = nv;
+        sset(off + wi, nv);
         if (nv != old) { changed = 1u; }
     } else {
         let rem = 32u - bi;
         let old0 = S[off + wi];
         let nv0 = (old0 & ~(vmask << bi)) | (v << bi);
-        S[off + wi] = nv0;
+        sset(off + wi, nv0);
         if (nv0 != old0) { changed = 1u; }
         if (wi + 1u < sig_w(sig)) {
             let old1 = S[off + wi + 1u];
             let nv1 = (old1 & ~(vmask >> rem)) | (v >> rem);
-            S[off + wi + 1u] = nv1;
+            sset(off + wi + 1u, nv1);
             if (nv1 != old1) { changed = 1u; }
         }
     }
@@ -1685,7 +1721,7 @@ fn run_block(bi: u32) -> u32 {
                     let idx = off + word;
                     let v = wget(f1, word);
                     if (S[idx] != v) {
-                        S[idx] = v;
+                        sset(idx, v);
                         changed = 1u;
                     }
                     sxset(idx, wxget(f1, word));
@@ -2189,7 +2225,7 @@ fn run_block(bi: u32) -> u32 {
                             let idx = off + word;
                             let v = wget(f2, word);
                             if (S[idx] != v) {
-                                S[idx] = v;
+                                sset(idx, v);
                                 changed = 1u;
                             }
                             sxset(idx, wxget(f2, word));
@@ -2492,6 +2528,38 @@ fn wmul_hi32(x: u32, y: u32) -> u32 {
     return p3 + (p1 >> 16u) + (p2 >> 16u) + (mid >> 16u);
 }
 
+
+// ---- Wavefront settle helpers -------------------------------------------
+// Split out of main to keep the entry function's local stack small (Metal
+// rejects oversized compute kernels). `always` runs every block in the range
+// unconditionally (the dedicated cycle layer).
+fn wf_pass(llo: u32, lhi: u32, dbase: u32, first: bool, always: bool) -> u32 {
+    for (var li: u32 = llo; li < lhi; li = li + 1u) {
+        let k = tables[P.t_layer_blocks + li];
+        var blk_active = always || first;
+        if (!blk_active) {
+            blk_active = ((tables[P.t_dyn_bits + k / 32u] >> (k % 32u)) & 1u) != 0u;
+        }
+        if (!blk_active) {
+            for (var r: u32 = tables[P.t_reads_offs + k]; r < tables[P.t_reads_offs + k + 1u]; r = r + 1u) {
+                let pw = tables[P.t_reads + r];
+                if ((prune_dirty[dbase + pw / 32u] & (1u << (pw % 32u))) != 0u) {
+                    blk_active = true;
+                    break;
+                }
+            }
+        }
+        if (!blk_active) { continue; }
+        let rc = run_block(k);
+        if (rc != ST_OK) { return rc; }
+    }
+    for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
+        prune_dirty[dbase + w] = prune_dirty[dbase + w] | prune_dirty[dbase + P.dirty_words + w];
+        prune_dirty[dbase + P.dirty_words + w] = 0u;
+    }
+    return ST_OK;
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     lane = gid.x;
@@ -2503,6 +2571,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     changed = 0u;
+    round_changed = 0u;
     nba_len = 0u;
     overflow = 0u;
     fault_pc = 0u;
@@ -2565,6 +2634,84 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         commit_nba();
 
         var settled = 0u;
+        if (P.n_prune != 0u) {
+            // Wavefront settle (net-change fixed point). Acyclic layers run
+            // dirty blocks only; the dedicated top cycle layer iterates in
+            // place until a pass leaves the plane unchanged. Convergence is
+            // judged on whole-plane net deltas via a shadow copy: a
+            // clear-then-rewrite block fires mark_dirty twice per execution
+            // but leaves the net plane unchanged, so event side-effects
+            // cannot drive the fixed point. Mirrors the refcpu oracle.
+            let dbase = lane * P.dirty_stride;
+            let img = lane * P.sig_stride * 2u;
+            for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
+                prune_dirty[dbase + w] = prune_dirty[dbase + w] | prune_dirty[dbase + P.dirty_words + w];
+                prune_dirty[dbase + P.dirty_words + w] = 0u;
+            }
+            var has_cyc = 0u;
+            let cyc_words = (P.n_blocks + 31u) / 32u;
+            for (var w: u32 = 0u; w < cyc_words; w = w + 1u) {
+                if (tables[P.t_cyc_bits + w] != 0u) { has_cyc = 1u; }
+            }
+            let acyc_end = select(P.max_comb_layer, P.max_comb_layer - 1u, has_cyc != 0u && P.max_comb_layer > 0u);
+            let first = (P.base_cycle + c) == 0u;
+            var round = 0u;
+            loop {
+                round = round + 1u;
+                if (round > P.max_settle) { break; }
+                var net = 0u;
+                for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
+                    settle_snap[img + i] = S[i];
+                }
+                for (var layer: u32 = 0u; layer < acyc_end; layer = layer + 1u) {
+                    let rc = wf_pass(tables[P.t_layer_off + layer], tables[P.t_layer_off + layer + 1u], dbase, first, false);
+                    if (rc != ST_OK) {
+                        status = rc;
+                        fault = fault_pc;
+                        cycles = fault_cycle;
+                        break;
+                    }
+                }
+                if (status != ST_OK) { break; }
+                for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
+                    if (settle_snap[img + i] != S[i]) { net = 1u; break; }
+                }
+                var outer_net = net;
+                if (has_cyc != 0u) {
+                    let clo = tables[P.t_layer_off + acyc_end];
+                    let chi = tables[P.t_layer_off + acyc_end + 1u];
+                    var inner = 0u;
+                    loop {
+                        inner = inner + 1u;
+                        if (inner > P.max_settle) { break; }
+                for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
+                    settle_snap[img + i] = S[i];
+                }
+                        let rc = wf_pass(clo, chi, dbase, false, true);
+                        if (rc != ST_OK) {
+                            status = rc;
+                            fault = fault_pc;
+                            cycles = fault_cycle;
+                            break;
+                        }
+                        net = 0u;
+                for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
+                    if (settle_snap[img + i] != S[i]) { net = 1u; break; }
+                }
+                        if (net == 0u) { break; }
+                        outer_net = 1u;
+                    }
+                    if (status != ST_OK) { break; }
+                    if (inner > P.max_settle) { break; }
+                }
+                if (outer_net == 0u) {
+                    settled = 1u;
+                    break;
+                }
+            }
+            for (var w: u32 = 0u; w < P.dirty_stride; w = w + 1u) { prune_dirty[dbase + w] = 0u; }
+
+        } else {
         // Layered settle: n_comb > 0 runs comb blocks in topological order
         // (one pass converges for acyclic networks); n_comb == 0 keeps the
         // legacy block-id order. `select` evaluates both arms, but the
@@ -2573,9 +2720,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let n_comb_eff = select(P.n_blocks - P.n_clocked, P.n_comb, P.n_comb != 0u);
         for (var it: u32 = 0u; it < P.max_settle; it = it + 1u) {
             changed = 0u;
+            let sbase = lane * P.sig_stride * 2u;
+            let xbase = sbase + P.sig_stride;
             for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
-                SETTLE_SNAP[i] = S[i];
-                SETTLE_SNAP_X[i] = SX[i];
+                settle_snap[sbase + i] = S[i];
+                settle_snap[xbase + i] = SX[i];
             }
             for (var idx: u32 = 0u; idx < n_comb_eff; idx = idx + 1u) {
                 let k = select(P.n_clocked + idx, settle_order[idx], P.n_comb != 0u);
@@ -2592,7 +2741,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             changed = 0u;
             for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
-                if (SETTLE_SNAP[i] != S[i] || SETTLE_SNAP_X[i] != SX[i]) {
+                if (settle_snap[sbase + i] != S[i] || settle_snap[xbase + i] != SX[i]) {
                     changed = 1u;
                     break;
                 }
@@ -2601,6 +2750,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 settled = 1u;
                 break;
             }
+        }
         }
         if (status != ST_OK) {
             break;

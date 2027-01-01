@@ -224,6 +224,8 @@ struct Lane<'a> {
     dirty: Vec<u32>,
     dirty_next: Vec<u32>,
     prune: bool,
+    /// Any net plane change since the current wavefront round started.
+    round_changed: bool,
 }
 
 impl<'a> Lane<'a> {
@@ -1733,16 +1735,23 @@ impl<'a> Lane<'a> {
                             let b = self.regs[f[2] as usize] & 1;
                             let bx = if four { self.rxz(f[2]) & 1 } else { 0 };
                             let base = self.p.signals[f[0] as usize].offset;
+                            let wi = (base + idx / 32) as usize;
+                            let old_v = self.sigs[wi];
+                            let old_x = if four { self.sigs_xz[wi] } else { 0 };
                             wput32(&mut self.sigs[base as usize..], idx, b, 1);
                             if four {
                                 wput32(&mut self.sigs_xz[base as usize..], idx, bx, 1);
                             }
-                            self.changed = true;
-                            // Dynamic index: conservatively dirty every word
-                            // of the target signal.
-                            let sw = self.p.signals[f[0] as usize].words;
-                            for word in 0..sw {
-                                self.mark_dirty(base + word);
+                            let dirty = self.sigs[wi] != old_v
+                                || (four && self.sigs_xz[wi] != old_x);
+                            if dirty {
+                                self.changed = true;
+                                // Dynamic index: conservatively dirty every
+                                // word of the target signal.
+                                let sw = self.p.signals[f[0] as usize].words;
+                                for word in 0..sw {
+                                    self.mark_dirty(base + word);
+                                }
                             }
                         }
                     }
@@ -1768,16 +1777,31 @@ impl<'a> Lane<'a> {
                         let v = self.regs[f[2] as usize] & mask_of(w);
                         let x = if four { self.rxz(f[2]) & mask_of(w) } else { 0 };
                         let base = self.p.signals[f[0] as usize].offset;
+                        // Snapshot the touched words (at most two) so the
+                        // dirty mark only fires on a real net change.
+                        let w0 = (lo / 32) as usize;
+                        let w1 = ((lo + w - 1) / 32) as usize;
+                        let old_v0 = self.sigs[base as usize + w0];
+                        let old_v1 = if w1 != w0 { self.sigs[base as usize + w1] } else { 0 };
+                        let old_x0 = if four { self.sigs_xz[base as usize + w0] } else { 0 };
+                        let old_x1 = if four && w1 != w0 { self.sigs_xz[base as usize + w1] } else { 0 };
                         wput32(&mut self.sigs[base as usize..], lo, v, w);
                         if four {
                             wput32(&mut self.sigs_xz[base as usize..], lo, x, w);
                         }
-                        self.changed = true;
-                        // Dynamic index: conservatively dirty every word of
-                        // the target signal.
-                        let sw = self.p.signals[f[0] as usize].words;
-                        for word in 0..sw {
-                            self.mark_dirty(base + word);
+                        let dirty = self.sigs[base as usize + w0] != old_v0
+                            || (w1 != w0 && self.sigs[base as usize + w1] != old_v1)
+                            || (four
+                                && (self.sigs_xz[base as usize + w0] != old_x0
+                                    || (w1 != w0 && self.sigs_xz[base as usize + w1] != old_x1)));
+                        if dirty {
+                            self.changed = true;
+                            // Dynamic index: conservatively dirty every word
+                            // of the target signal.
+                            let sw = self.p.signals[f[0] as usize].words;
+                            for word in 0..sw {
+                                self.mark_dirty(base + word);
+                            }
                         }
                     }
                 }
@@ -2460,6 +2484,7 @@ impl<'a> Lane<'a> {
     fn mark_dirty(&mut self, word: u32) {
         if self.prune {
             self.dirty_next[(word / 32) as usize] |= 1u32 << (word % 32);
+            self.round_changed = true;
         }
     }
 
@@ -2873,6 +2898,7 @@ pub fn run_lane_with_commands(
         dirty: vec![0u32; dirty_words],
         dirty_next: vec![0u32; dirty_words],
         prune,
+        round_changed: false,
     };
     let n_clocked = program.clocked_blocks().count() as u32;
     // One-pass settle: comb blocks in topological (layer, block-id) order so
@@ -3007,31 +3033,52 @@ pub fn run_lane_with_commands(
         // wavefront does the same once, on cycle 0.
         let first_settle = cycle == 0;
         if prune {
-            // Wavefront settle: acyclic comb blocks run when their read set
-            // carries a dirty bit; cycle members (real RTL comb loops, e.g.
-            // decoder interlocks and FSM priority chains) always run and the
-            // whole wavefront repeats until the plane stops changing — the
-            // delta-cycle semantics of the event-driven scheduler. The seed
-            // dirty set comes from pokes, clocked stores and NBA commits.
-            // No full-plane snapshot is needed: mark_dirty fires only when
-            // the net value differs, so a clear-then-rewrite block cannot
-            // fake progress. Round count is bounded by max_settle.
+            // Wavefront settle. Acyclic layers run acyclic comb blocks when
+            // their read set carries a dirty bit; the dedicated top layer
+            // (all cycle members — real RTL comb loops) iterates in place:
+            // each inner pass re-runs every cycle member and merges their
+            // stores, matching the event scheduler's delta-cycle settling,
+            // until a pass produces no net change. Outer rounds shuttle
+            // values between the cycle core and the acyclic layers around
+            // it until a whole round is change-free. Seed dirty (pokes,
+            // clocked stores, NBA commits) primes the first round. No
+            // full-plane snapshot: mark_dirty fires only on net change, so
+            // clear-then-rewrite blocks cannot fake progress.
+            for w in 0..lane.dirty.len() {
+                lane.dirty[w] |= lane.dirty_next[w];
+                lane.dirty_next[w] = 0;
+            }
+            let has_cyc = program.cycle_member_bits.iter().any(|&w| w != 0);
+            let acyc_end = if has_cyc {
+                program.max_comb_layer - 1
+            } else {
+                program.max_comb_layer
+            };
             let mut round = 0u32;
             let mut settled_ok = false;
+            // Net-change detection uses whole-plane snapshots: a
+            // clear-then-rewrite block (mhpmevent pattern) fires mark_dirty
+            // twice per execution but leaves the net plane unchanged, so
+            // event side-effects cannot drive the fixed point.
+            let plane_changed = |lane: &Lane, a: &[u32], b: &[u32]| -> bool {
+                lane.sigs != a || (lane.p.four_state && lane.sigs_xz != b)
+            };
             'wave: loop {
                 round += 1;
                 if round > program.max_settle {
                     break 'wave;
                 }
-                let snap = lane.dirty.clone();
-                for layer in 0..program.max_comb_layer {
+                let outer_v = lane.sigs.clone();
+                let outer_x = if program.four_state {
+                    lane.sigs_xz.clone()
+                } else {
+                    Vec::new()
+                };
+                for layer in 0..acyc_end {
                     let lo = program.layer_block_offs[layer as usize] as usize;
                     let hi = program.layer_block_offs[layer as usize + 1] as usize;
                     for &k in &program.layer_blocks[lo..hi] {
                         let mut active = first_settle
-                            || program.cycle_member_bits[k as usize / 32]
-                                & (1u32 << (k % 32))
-                                != 0
                             || program.dynamic_read_bits[k as usize / 32]
                                 & (1u32 << (k % 32))
                                 != 0;
@@ -3065,7 +3112,42 @@ pub fn run_lane_with_commands(
                         lane.dirty_next[w] = 0;
                     }
                 }
-                if lane.dirty == snap {
+                let mut outer_changed = plane_changed(&lane, &outer_v, &outer_x);
+                if has_cyc {
+                    let lo = program.layer_block_offs[acyc_end as usize] as usize;
+                    let hi = program.layer_block_offs[acyc_end as usize + 1] as usize;
+                    let mut inner = 0u32;
+                    loop {
+                        inner += 1;
+                        if inner > program.max_settle {
+                            break 'wave;
+                        }
+                        let inner_v = lane.sigs.clone();
+                        let inner_x = if program.four_state {
+                            lane.sigs_xz.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        for &k in &program.layer_blocks[lo..hi] {
+                            active_blocks += 1;
+                            let rc = lane.run_block(k);
+                            if rc != ST_OK {
+                                status = rc;
+                                fault = lane.fault_pc;
+                                break 'cycles;
+                            }
+                        }
+                        for w in 0..lane.dirty.len() {
+                            lane.dirty[w] |= lane.dirty_next[w];
+                            lane.dirty_next[w] = 0;
+                        }
+                        if !plane_changed(&lane, &inner_v, &inner_x) {
+                            break;
+                        }
+                        outer_changed = true;
+                    }
+                }
+                if !outer_changed {
                     settled_ok = true;
                     break 'wave;
                 }

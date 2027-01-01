@@ -225,6 +225,19 @@ struct Params {
     /// Comb blocks in (topological layer, block id) order. 0 disables the
     /// layered settle: the kernels fall back to the legacy block-id order.
     n_comb: u32,
+    /// 1 enables the wavefront settle (pruning tables + cycle-member
+    /// iteration); 0 keeps the layered full-block settle.
+    n_prune: u32,
+    max_comb_layer: u32,
+    dirty_words: u32,
+    dirty_stride: u32,
+    // Segment offsets of the packed prune-tables buffer (binding 24).
+    t_layer_off: u32,
+    t_layer_blocks: u32,
+    t_reads_offs: u32,
+    t_reads: u32,
+    t_dyn_bits: u32,
+    t_cyc_bits: u32,
 }
 
 /// Outcome of one lane after the chunked run finished.
@@ -790,6 +803,15 @@ pub fn run_batch_with_commands_and_workgroup(
             // order (binding 23); an empty order selects the legacy block-id
             // path inside the shader via `n_comb == 0`.
             bgl_entries.push(storage(23, true));
+            // Wavefront pruning: packed read-only tables + per-lane dirty
+            // bitmap (both placements).
+            bgl_entries.extend([storage(24, true), storage(25, false)]);
+            if placement == Placement::Private {
+                // Private kernel keeps its layered-settle snapshot planes in
+                // a storage buffer (binding 26) instead of a private array:
+                // the private-storage thread stack is at the Metal limit.
+                bgl_entries.push(storage(26, false));
+            }
             let bgl = g
                 .device
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1146,6 +1168,59 @@ pub fn run_batch_with_commands_and_workgroup(
         }),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     });
+    // Wavefront pruning tables (both placements): layer grouping CSR, block
+    // read sets, dynamic-read and cycle-member bitmaps, plus the per-lane
+    // dirty bitmap pair (dirty + dirty_next, zero-initialized).
+    let table_buf = |label: &'static str, words: &Vec<u32>| {
+        g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(if words.is_empty() {
+                &[0u32]
+            } else {
+                words
+            }),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        })
+    };
+    // Pack the six read-only pruning tables into one storage buffer: the
+    // WebGPU per-stage buffer-binding limit (29 on this adapter) leaves no
+    // room for one binding each, so segment offsets ride in Params instead.
+    let mut prune_tables: Vec<u32> = Vec::new();
+    let t_layer_off = prune_tables.len() as u32;
+    prune_tables.extend_from_slice(&program.layer_block_offs);
+    let t_layer_blocks = prune_tables.len() as u32;
+    prune_tables.extend_from_slice(&program.layer_blocks);
+    let t_reads_offs = prune_tables.len() as u32;
+    prune_tables.extend_from_slice(&program.block_reads_offs);
+    let t_reads = prune_tables.len() as u32;
+    prune_tables.extend_from_slice(&program.block_reads);
+    let t_dyn_bits = prune_tables.len() as u32;
+    prune_tables.extend_from_slice(&program.dynamic_read_bits);
+    let t_cyc_bits = prune_tables.len() as u32;
+    prune_tables.extend_from_slice(&program.cycle_member_bits);
+    let prune_buf = table_buf("xezim-prune-tables", &prune_tables);
+    let dirty_words_u32 = ((sig_stride + 31) / 32).max(1);
+    let dirty_stride = dirty_words_u32 * 2;
+    let dirty_init = vec![0u32; lanes as usize * dirty_stride as usize];
+    let dirty_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("xezim-prune-dirty"),
+        contents: bytemuck::cast_slice(&dirty_init),
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+    });
+    // Private kernel layered-settle snapshot planes (binding 26): [snap |
+    // snap_x] per lane, sig_stride words each.
+    let priv_snap_buf = if placement == Placement::Private {
+        g.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("xezim-priv-settle-snap"),
+            size: (lanes as u64 * sig_stride as u64 * 2 * 4).max(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    } else {
+        dummy_mask_buf.clone()
+    };
 
     let mut bind_group_entries: Vec<wgpu::BindGroupEntry> = vec![
         wgpu::BindGroupEntry {
@@ -1247,6 +1322,20 @@ pub fn run_batch_with_commands_and_workgroup(
         binding: 23,
         resource: order_buf.as_entire_binding(),
     });
+    bind_group_entries.push(wgpu::BindGroupEntry {
+        binding: 24,
+        resource: prune_buf.as_entire_binding(),
+    });
+    bind_group_entries.push(wgpu::BindGroupEntry {
+        binding: 25,
+        resource: dirty_buf.as_entire_binding(),
+    });
+    if placement == Placement::Private {
+        bind_group_entries.push(wgpu::BindGroupEntry {
+            binding: 26,
+            resource: priv_snap_buf.as_entire_binding(),
+        });
+    }
     let bind_group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("xezim-gpu-bg"),
         layout: &cached._bgl,
@@ -1284,6 +1373,22 @@ pub fn run_batch_with_commands_and_workgroup(
             } else {
                 program.settle_order.len() as u32
             },
+            n_prune: u32::from(
+                !program.layer_blocks.is_empty()
+                    && !program.settle_order.is_empty()
+                    && !program.four_state
+                    && std::env::var_os("XEZIM_NO_PRUNE").is_none()
+                    && std::env::var_os("XEZIM_NO_TOPO").is_none(),
+            ),
+            max_comb_layer: program.max_comb_layer,
+            dirty_words: dirty_words_u32,
+            dirty_stride,
+            t_layer_off,
+            t_layer_blocks,
+            t_reads_offs,
+            t_reads,
+            t_dyn_bits,
+            t_cyc_bits,
         };
         g.queue
             .write_buffer(&param_buf, 0, bytemuck::bytes_of(&params));

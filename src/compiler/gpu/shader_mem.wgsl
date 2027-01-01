@@ -25,6 +25,19 @@ struct Params {
     // Comb blocks in (topological layer, block id) order. 0 disables the
     // layered settle: the loop falls back to the legacy block-id order.
     n_comb: u32,
+    // 1 enables the wavefront settle (pruning tables + cycle-member
+    // iteration); 0 keeps the layered full-block settle.
+    n_prune: u32,
+    max_comb_layer: u32,
+    dirty_words: u32,
+    dirty_stride: u32,
+    // Segment offsets of the packed prune-tables buffer (binding 24).
+    t_layer_off: u32,
+    t_layer_blocks: u32,
+    t_reads_offs: u32,
+    t_reads: u32,
+    t_dyn_bits: u32,
+    t_cyc_bits: u32,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -65,6 +78,11 @@ struct Params {
 // Comb blocks in (topological layer, block id) order: executing the settle
 // loop in this order converges in one pass for acyclic comb networks.
 @group(0) @binding(23) var<storage, read> settle_order: array<u32>;
+// Wavefront pruning: all six read-only tables packed into one buffer
+// (segment offsets in Params), plus the per-lane dirty bitmap pair
+// (dirty + dirty_next, `dirty_stride` words per lane).
+@group(0) @binding(24) var<storage, read> tables: array<u32>;
+@group(0) @binding(25) var<storage, read_write> prune_dirty: array<u32>;
 
 const CMD_POKE: u32 = 0u;
 const CMD_CHECK: u32 = 1u;
@@ -198,6 +216,7 @@ struct ElemRef {
 
 var<private> lane: u32;
 var<private> changed: u32;
+var<private> round_changed: u32;
 var<private> nba_len: u32;
 var<private> overflow: u32;
 var<private> fault_pc: u32;
@@ -259,7 +278,18 @@ fn sget(i: u32) -> u32 {
     return sigs[lane * P.sig_stride + i];
 }
 fn sset(i: u32, v: u32) {
-    sigs[lane * P.sig_stride + i] = v;
+    let base = lane * P.sig_stride;
+    if (sigs[base + i] != v) {
+        sigs[base + i] = v;
+        mark_dirty(i);
+    }
+}
+fn mark_dirty(idx: u32) {
+    if (P.n_prune != 0u) {
+        let base = lane * P.dirty_stride + P.dirty_words;
+        prune_dirty[base + idx / 32u] = prune_dirty[base + idx / 32u] | (1u << (idx % 32u));
+        round_changed = 1u;
+    }
 }
 fn rget(i: u32) -> u32 {
     return regs[lane * P.n_regs + i];
@@ -296,7 +326,11 @@ fn sxget(i: u32) -> u32 {
 }
 fn sxset(i: u32, v: u32) {
     if (four() != 0u) {
-        sigs_xz[lane * P.sig_stride + i] = v;
+        let base = lane * P.sig_stride;
+        if (sigs_xz[base + i] != v) {
+            sigs_xz[base + i] = v;
+            mark_dirty(i);
+        }
     }
 }
 
@@ -2730,6 +2764,38 @@ fn wmul_hi32(x: u32, y: u32) -> u32 {
     return p3 + (p1 >> 16u) + (p2 >> 16u) + (mid >> 16u);
 }
 
+
+// ---- Wavefront settle helpers -------------------------------------------
+// Split out of main to keep the entry function's local stack small (Metal
+// rejects oversized compute kernels). `always` runs every block in the range
+// unconditionally (the dedicated cycle layer).
+fn wf_pass(llo: u32, lhi: u32, dbase: u32, first: bool, always: bool) -> u32 {
+    for (var li: u32 = llo; li < lhi; li = li + 1u) {
+        let k = tables[P.t_layer_blocks + li];
+        var blk_active = always || first;
+        if (!blk_active) {
+            blk_active = ((tables[P.t_dyn_bits + k / 32u] >> (k % 32u)) & 1u) != 0u;
+        }
+        if (!blk_active) {
+            for (var r: u32 = tables[P.t_reads_offs + k]; r < tables[P.t_reads_offs + k + 1u]; r = r + 1u) {
+                let pw = tables[P.t_reads + r];
+                if ((prune_dirty[dbase + pw / 32u] & (1u << (pw % 32u))) != 0u) {
+                    blk_active = true;
+                    break;
+                }
+            }
+        }
+        if (!blk_active) { continue; }
+        let rc = run_block(k);
+        if (rc != ST_OK) { return rc; }
+    }
+    for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
+        prune_dirty[dbase + w] = prune_dirty[dbase + w] | prune_dirty[dbase + P.dirty_words + w];
+        prune_dirty[dbase + P.dirty_words + w] = 0u;
+    }
+    return ST_OK;
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     lane = gid.x;
@@ -2741,6 +2807,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     changed = 0u;
+    round_changed = 0u;
     nba_len = 0u;
     overflow = 0u;
     fault_pc = 0u;
@@ -2781,6 +2848,84 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         var settled = 0u;
         let img = lane * P.sig_stride;
+        if (P.n_prune != 0u) {
+            // Wavefront settle (net-change fixed point). Acyclic layers run
+            // dirty blocks only; the dedicated top cycle layer iterates in
+            // place until a pass leaves the plane unchanged. Convergence is
+            // judged on whole-plane net deltas via a shadow copy: a
+            // clear-then-rewrite block fires mark_dirty twice per execution
+            // but leaves the net plane unchanged, so event side-effects
+            // cannot drive the fixed point. Mirrors the refcpu oracle.
+            let dbase = lane * P.dirty_stride;
+            let img = lane * P.sig_stride;
+            for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
+                prune_dirty[dbase + w] = prune_dirty[dbase + w] | prune_dirty[dbase + P.dirty_words + w];
+                prune_dirty[dbase + P.dirty_words + w] = 0u;
+            }
+            var has_cyc = 0u;
+            let cyc_words = (P.n_blocks + 31u) / 32u;
+            for (var w: u32 = 0u; w < cyc_words; w = w + 1u) {
+                if (tables[P.t_cyc_bits + w] != 0u) { has_cyc = 1u; }
+            }
+            let acyc_end = select(P.max_comb_layer, P.max_comb_layer - 1u, has_cyc != 0u && P.max_comb_layer > 0u);
+            let first = (P.base_cycle + c) == 0u;
+            var round = 0u;
+            loop {
+                round = round + 1u;
+                if (round > P.max_settle) { break; }
+                var net = 0u;
+                for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
+                    settle_shadow[img + i] = sigs[img + i];
+                }
+                for (var layer: u32 = 0u; layer < acyc_end; layer = layer + 1u) {
+                    let rc = wf_pass(tables[P.t_layer_off + layer], tables[P.t_layer_off + layer + 1u], dbase, first, false);
+                    if (rc != ST_OK) {
+                        status = rc;
+                        fault = fault_pc;
+                        cycles = fault_cycle;
+                        break;
+                    }
+                }
+                if (status != ST_OK) { break; }
+                for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
+                    if (settle_shadow[img + i] != sigs[img + i]) { net = 1u; break; }
+                }
+                var outer_net = net;
+                if (has_cyc != 0u) {
+                    let clo = tables[P.t_layer_off + acyc_end];
+                    let chi = tables[P.t_layer_off + acyc_end + 1u];
+                    var inner = 0u;
+                    loop {
+                        inner = inner + 1u;
+                        if (inner > P.max_settle) { break; }
+                for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
+                    settle_shadow[img + i] = sigs[img + i];
+                }
+                        let rc = wf_pass(clo, chi, dbase, false, true);
+                        if (rc != ST_OK) {
+                            status = rc;
+                            fault = fault_pc;
+                            cycles = fault_cycle;
+                            break;
+                        }
+                        net = 0u;
+                for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
+                    if (settle_shadow[img + i] != sigs[img + i]) { net = 1u; break; }
+                }
+                        if (net == 0u) { break; }
+                        outer_net = 1u;
+                    }
+                    if (status != ST_OK) { break; }
+                    if (inner > P.max_settle) { break; }
+                }
+                if (outer_net == 0u) {
+                    settled = 1u;
+                    break;
+                }
+            }
+            for (var w: u32 = 0u; w < P.dirty_stride; w = w + 1u) { prune_dirty[dbase + w] = 0u; }
+
+        } else {
         // Layered settle: n_comb > 0 runs comb blocks in topological order
         // (one pass converges for acyclic networks); n_comb == 0 keeps the
         // legacy block-id order. `select` evaluates both arms, but the
@@ -2820,6 +2965,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 settled = 1u;
                 break;
             }
+        }
         }
         if (status != ST_OK) {
             break;
