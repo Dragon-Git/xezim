@@ -981,6 +981,43 @@ All three GPU runs and refcpu `status=0` at `stop_cycle=20000`; 108/108
 differential suite (both placements) and 6/6 layer tests pass. Cumulative gain
 since wavefront enablement: 15.60 -> 4.47 ms/cycle (3.49×).
 
+### 2.4.13 Compile-time peephole fusion and four-state shader specialization
+
+Two compile-time changes applied together (ABI_VERSION 18 -> 19):
+
+* `src/compiler/gpu/peephole.rs` runs on each lowered block before device
+  packing. It fuses the highest-frequency adjacent pairs into single records
+  (`Const2`, `ConstLoadSig`, `ConstStore`, `SigStore`, `LoadSigBrNz`), folds a
+  constant feeding `BrFalse`/`BrNz` into an unconditional jump or dead branch,
+  and drops the trailing `Halt` (the fetch loop already returns `ST_OK` at
+  `pc >= block.len`). Every PC-bearing field and `jump_words` entry is remapped
+  through a PC map, so a jump to the second instruction of a fused pair lands
+  after it; a pair is never fused when its second instruction is a branch
+  target. The X-free driver collector in `gpu_extract.rs` was updated for the
+  two fused store destinations (`f[2]`), and `layer.rs` classifies the new
+  opcodes' signal read/write ranges. Ibex instruction count drops 17507 ->
+  15116 (-13.7%) with `rejected=0`.
+* `four()` in both WGSL kernels is specialized from `@XEZIM_FOUR_STATE@` at
+  pipeline creation and included in the pipeline cache key. On two-state
+  designs the constant `0u` lets the Metal backend eliminate every X/Z branch
+  and plane access along the hot path without changing the bind-group layout.
+
+Measured (release, Ibex hello, Memory placement, 20000 cycles):
+
+| | previous (§2.4.12) | this version | speedup |
+|---|---|---|---|
+| GPU single lane (3 runs) | 4.474 ms/cycle | **3.926 ms/cycle** (79.460 / 78.034 / 78.056 s) | **1.14×** |
+| GPU 8 lanes × 1000 cycles | 4.642 s | 4.056 s | 1.14× |
+| GPU 64 lanes × 1000 cycles | 5.197 s | 4.524 s | 1.15× |
+| refcpu | 0.609 ms/cycle (12.18 s) | 0.552 ms/cycle (11.040 s) | 1.10× |
+
+All three GPU runs and refcpu `status=0` at `stop_cycle=20000`; 108/108
+differential suite, 286/286 lib unit tests (including 4 new peephole tests and
+both specialized WGSL validation forms) pass. Since refcpu is unaffected by
+the shader specialization, its 1.10× gain isolates the peephole contribution;
+the remaining ~1.04× is the two-state shader specialization. Cumulative gain
+since wavefront enablement: 15.60 -> 3.93 ms/cycle (3.97×).
+
 
 ## 3. Correctness evidence
 
