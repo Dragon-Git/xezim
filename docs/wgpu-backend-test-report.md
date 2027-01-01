@@ -856,6 +856,91 @@ All runs `status=0` at `stop_cycle=200`. Remaining GPU cost is now dominated
 by the per-layer dirty-bitmap merges in `wf_pass` (dirty_words words per
 layer per round, 19 layers) and block execution itself.
 
+Full-run confirmation (`20000` cycles, Memory placement, release, same command
+as the §2.4.8 baseline):
+
+| | plane snapshot | dirty-word snapshot | speedup |
+|---|---|---|---|
+| GPU single lane (3 runs, 20000 cycles) | 9.23 ms/cycle | **5.60 ms/cycle** (112.0 s) | **1.65×** |
+| refcpu | 0.61 ms/cycle | 0.61 ms/cycle (12.11 s) | 1.00× |
+| GPU 8 lanes × 1000 cycles | — | 6.000 s (6.00 ms/lane-cycle) | — |
+| GPU 64 lanes × 1000 cycles | — | 7.236 s (7.24 ms/lane-cycle) | — |
+
+All three GPU runs and refcpu `status=0` at `stop_cycle=20000`; 8/64-lane probes
+`status lane0=0`; prune tables `layer_blocks=1346`, `max_layer=19`,
+`reads=2245`, `cycle_members=76`, `dynamic_reads=12`. Note: the bench's optional
+third CLI argument is `cpu_time_ns`; with `0` the CPU arm runs 0 ns, so the
+printed `final-state agreement` line is not a CPU-vs-GPU check in this run
+(GPU-vs-refcpu status/stop-cycle agreement is asserted).
+
+### 2.4.10 4096-lane batch ceiling probe
+
+`DEFAULT_MAX_LANES` is 4096, but Ibex hello's per-lane `mem_stride = 262144`
+words (1 MiB) makes a 4096-lane batch hit three separate ceilings:
+
+1. Host budget: `HOST_BATCH_WORDS = 256 << 20` words (1 GiB); 4096 lanes need
+   `1,108,532,357` words (~4.13 GiB). An opt-in `XEZIM_HOST_BATCH_WORDS`
+   override was added to `driver.rs` (default unchanged) for probing.
+2. Adapter storage buffer: `packed RAM: need 1073741824 words, adapter allows
+   1073741823` — 4096 lanes need exactly 4 GiB, exceeding the 4 GiB − 4 B
+   Metal/wgpu limit by **one word**.
+3. Readback buffer (merges all per-lane signal + RAM planes): 4095 lanes reach
+   `4,425,515,640` bytes > `4,294,967,295` bytes, so the practical ceiling is
+   ~3974 lanes on this 16 GB M2 Pro.
+
+`ibex_bench` gained `XEZIM_TP_ONLY`, `XEZIM_TP_LANES`, `XEZIM_TP_CYCLES` for
+independent throughput probes. Steady-state (1000 cycles, Memory placement):
+
+| lanes | wall | M lane-cycles/s | status lane0 |
+|---|---|---|---|
+| 64 | 7.236 s | 0.01 | 0 |
+| 512 | 7.882 s | 0.06 | 0 |
+| 2048 | 10.638 s | 0.19 | 0 |
+| 3900 | 15.154 s | 0.26 | 0 |
+
+Relative to 64 lanes, 3900 lanes (60.9×) deliver 29× throughput (~48% scaling
+efficiency). True 4096 lanes would require shaving at least one word per lane
+off `mem_stride` and splitting the readback buffer so sigs and RAM are copied
+back separately; on this host 3900 lanes already approaches the memory limit.
+
+### 2.4.11 Sparse dirty-word event dispatch + compressed active-block lists
+
+The wavefront scheduler no longer scans every layer's full block list or
+merges the full dirty bitmap per layer:
+
+* `layer.rs` builds a reverse CSR (`word_readers_offs` / `word_readers`,
+  plane word -> reader comb blocks in `(layer, block)` order) plus
+  `block_layer`; both are packed into `prune_buf` (binding 24) and mixed into
+  `program_hash`.
+* `mark_dirty` appends the changed plane-word index to a per-lane sparse
+  list (`dirty_len <= sig_stride`), deduplicated by the existing dirty bitmap.
+* Each wavefront round seeds cycle-0 and dynamic-read blocks, then drains
+  newly appended dirty words once per layer via `wf_drain_events`, enqueuing
+  reader blocks (deduplicated by `active_seen`) into per-layer compressed
+  active-block lists (`layer_active_len` + `layer_active_blocks`).
+  `wf_run_layer` executes only that compact list. The dirty bitmap + sparse
+  list persist across outer rounds so cycle-layer writes can wake lower-layer
+  blocks on the next round.
+* `dirty_stride` grows to `3*dirty_words + sig_stride + 1 + active_seen_words
+  + max_comb_layer + n_comb` u32 words per lane (~9.6 KB/lane on Ibex).
+  No new storage binding was needed (still within the 29-buffer limit).
+
+Measured (release, Ibex hello, Memory placement, 20000 cycles):
+
+| | dirty-word snapshot | sparse dispatch | speedup |
+|---|---|---|---|
+| GPU single lane (3 runs) | 5.60 ms/cycle | **4.78 ms/cycle** (95.62 s) | **1.17×** |
+| GPU 8 lanes × 1000 cycles | 6.000 s | 4.952 s | 1.21× |
+| GPU 64 lanes × 1000 cycles | 7.236 s | 5.486 s | 1.32× |
+| refcpu | 0.61 ms/cycle | 0.61 ms/cycle (12.17 s) | 1.00× |
+
+All three GPU runs and refcpu `status=0` at `stop_cycle=20000`; 108/108
+differential suite (both placements) passes. The gain is smaller than the
+initial scheduling-overhead estimate: after removing full-bitmap merges and
+per-block read-set scans, the dominant cost is block execution itself
+(~2422 executed instructions/cycle plus per-word `snap_touch`/`mark_dirty`).
+Cumulative gain since wavefront enablement: 15.60 -> 4.78 ms/cycle (3.26×).
+
 
 ## 3. Correctness evidence
 

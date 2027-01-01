@@ -190,10 +190,17 @@ fn main() {
 
     // ---- device run to $finish --------------------------------------------
     // XEZIM_BENCH_CYCLES overrides the run length for quick experiments.
-    let run_cycles: u32 = std::env::var("XEZIM_BENCH_CYCLES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(20000);
+    // XEZIM_TP_ONLY skips the long device runs so throughput probes can be
+    // configured independently with XEZIM_TP_LANES / XEZIM_TP_CYCLES.
+    let tp_only = std::env::var_os("XEZIM_TP_ONLY").is_some();
+    let run_cycles: u32 = if tp_only {
+        1
+    } else {
+        std::env::var("XEZIM_BENCH_CYCLES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20000)
+    };
     let mut run_stats: Vec<f64> = Vec::new();
     let mut stop_cycles = 0u32;
     let mut stop_status = 0u32;
@@ -260,8 +267,20 @@ fn main() {
     assert_eq!(stop_cycles, ref_out.cycles, "gpu/refcpu stop cycle disagree");
 
     // ---- multi-lane throughput --------------------------------------------
-    let tp_cycles = run_cycles.min(1000);
-    for lanes in [8u32, 64] {
+    let tp_cycles: u32 = std::env::var("XEZIM_TP_CYCLES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| run_cycles.min(1000));
+    let tp_lanes: Vec<u32> = std::env::var("XEZIM_TP_LANES")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .filter_map(|p| p.trim().parse().ok())
+                .collect()
+        })
+        .filter(|v: &Vec<u32>| !v.is_empty())
+        .unwrap_or_else(|| vec![8, 64]);
+    for lanes in tp_lanes {
         let t = Instant::now();
         let (batch, _info) = design
             .run_batch_with(
@@ -280,6 +299,10 @@ fn main() {
             lane_cycles / dt.as_secs_f64() / 1e6,
             batch.lanes[0].status
         );
+    }
+
+    if tp_only {
+        return;
     }
 
     // ---- CPU baseline ------------------------------------------------------
