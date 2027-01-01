@@ -165,6 +165,8 @@ pub fn program_hash(program: &Program) -> u64 {
     hash = mix_slice(hash, &program.layer_blocks);
     hash = mix_slice(hash, &program.block_reads_offs);
     hash = mix_slice(hash, &program.block_reads);
+    hash = mix_slice(hash, &program.dynamic_read_bits);
+    hash = mix_slice(hash, &program.cycle_member_bits);
 
     for sig in &program.signals {
         hash = mix_u32(hash, sig.width);

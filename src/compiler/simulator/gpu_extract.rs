@@ -1425,6 +1425,8 @@ impl Simulator {
             block_reads_offs: Vec::new(),
             block_reads: Vec::new(),
             max_comb_layer: 0,
+            dynamic_read_bits: Vec::new(),
+            cycle_member_bits: Vec::new(),
         };
         // A wide-signal NBA-only block has no wide register op, so the lowerer
         // leaves `reg_words` at 0; its NBA snapshot still needs one slot per
@@ -1459,25 +1461,43 @@ impl Simulator {
         program.block_reads_offs = layering.block_reads_offs;
         program.block_reads = layering.block_reads;
         program.max_comb_layer = layering.max_comb_layer;
+        program.dynamic_read_bits = layering.dynamic_read_bits;
+        program.cycle_member_bits = layering.cycle_member_bits;
         if layering.has_cycle {
-            let name = |b: u32| names.get(b as usize).map(|s| s.as_str()).unwrap_or("?");
-            eprintln!(
-                "[gpu-admit] comb cycle: {} self-loop(s) {:?}, {} scc member(s) {:?}",
-                layering.self_loop_blocks.len(),
-                layering
-                    .self_loop_blocks
-                    .iter()
-                    .map(|&b| name(b))
-                    .collect::<Vec<_>>(),
-                layering.cycle_blocks.len() - layering.self_loop_blocks.len(),
-                layering
-                    .cycle_blocks
-                    .iter()
-                    .skip(layering.self_loop_blocks.len())
-                    .take(12)
-                    .map(|&b| name(b))
-                    .collect::<Vec<_>>()
-            );
+            // Report each cycle block's actual read/write signal names so the
+            // cycle can be traced back to RTL.
+            fn sig_names(names: &[String], ids: impl Iterator<Item = u32>) -> Vec<String> {
+                let mut v: Vec<String> = ids.filter_map(|i| names.get(i as usize).cloned()).collect();
+                v.sort();
+                v.dedup();
+                v.truncate(6);
+                v
+            }
+            for &b in layering.self_loop_blocks.iter().take(16) {
+                let mut reads = crate::compiler::gpu::layer::RangeSet::new();
+                let mut writes = crate::compiler::gpu::layer::RangeSet::new();
+                crate::compiler::gpu::layer::block_reads_writes(&program, b as usize, &mut reads, &mut writes);
+                let both: Vec<u32> = writes
+                    .keys()
+                    .filter(|s| reads.contains_key(s))
+                    .copied()
+                    .collect();
+                eprintln!(
+                    "[gpu-admit] self-loop block {b}: W={:?} R∩W={:?}",
+                    sig_names(&names, writes.keys().copied()),
+                    sig_names(&names, both.iter().copied())
+                );
+            }
+            for &b in layering.cycle_blocks.iter().take(6) {
+                let mut reads = crate::compiler::gpu::layer::RangeSet::new();
+                let mut writes = crate::compiler::gpu::layer::RangeSet::new();
+                crate::compiler::gpu::layer::block_reads_writes(&program, b as usize, &mut reads, &mut writes);
+                eprintln!(
+                    "[gpu-admit] scc block {b}: W={:?} R={:?}",
+                    sig_names(&names, writes.keys().copied()),
+                    sig_names(&names, reads.keys().copied())
+                );
+            }
         }
 
         Design {

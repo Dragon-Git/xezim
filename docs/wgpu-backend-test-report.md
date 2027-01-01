@@ -742,6 +742,45 @@ Next lever: **word- or bit-granular read/write sets** so these alias cycles
 dissolve and pruning enables on real RTL; until then the wavefront is the
 correct and faster path only for designs without signal-level cycles.
 
+### 2.4.7 Bit-granular sets + cycle-member iteration: pruning enables on Ibex
+
+The follow-up replaced signal-level sets with **bit ranges** and turned the
+Ibex cycle wall into an iterative mode:
+
+* `layer::build` now extracts per-block read/write **bit ranges** (each op's
+  operand mapping audited against its executor: window ops carry `lo`/`hi`,
+  dynamic-index ops contribute no static range). Cycle detection — self
+  loops, dependency edges, and the writer-alignment fixed point — all work
+  on bit-range intersection, dissolving the word-alias false cycles. The
+  runtime dirty bitmap is one bit per **plane word** (`block_reads` entries
+  are plane word indices); word granularity trades precision for a single
+  bit test per read entry.
+* **Cycle members** (iterative Tarjan: SCC size > 1 plus read-write
+  self-loops) keep a layer position — lowest layer strictly above every
+  acyclic predecessor — and **always execute, re-running every wavefront
+  round** until the plane stops changing: the delta-cycle semantics of the
+  event-driven scheduler. Blocks with a runtime-index read op
+  (`dynamic_read_bits`) also always run: their dynamic target plane value
+  is fixed before settle, so one execution suffices, and their static read
+  set excludes the dynamic op (this dissolved most of the 419-member SCC).
+  The wavefront repeats (`round <= max_settle`, convergence when a round's
+  end dirty set equals its start); acyclic blocks re-run whenever the cycle
+  members' stores dirty their inputs.
+* Ibex measurement (release, 2000 cycles, `XEZIM_SETTLE_STATS`): **prune on,
+  active 187.7 / 1346 blocks per cycle (13.9%), 2.002 rounds/cycle,
+  status=0** — a 7.2× execution-volume cut. Cycle diagnostics name the real
+  loops: 9 self-loops (decoder interlocks like `opcode_alu`, the ALU barrel
+  shifter's `shift_result`/`shift_fill` priority chain, multdiv
+  `div_counter_d`, CSR counters' `counter_load`/`we`) and 318 SCC members
+  (controller FSM priority-arbitration chains). Steady state vs reset
+  differs as expected (first ~20 cycles run 33.8% while the reset domain
+  initializes).
+
+Suite: 108/108 with bit-granular pruning on. Remaining lever for the GPU
+side: kernel (WGSL) adoption of the wavefront tables (the kernels still run
+the layered full-block settle), plus layer-loop scan cost tuning.
+
+
 
 
 ## 3. Correctness evidence

@@ -508,6 +508,13 @@ pub struct Program {
     pub block_reads_offs: Vec<u32>,
     pub block_reads: Vec<u32>,
     pub max_comb_layer: u32,
+    /// Per-block bitmap: blocks holding a runtime-index read op always
+    /// execute in their wavefront layer (see [`Program::block_reads`]).
+    pub dynamic_read_bits: Vec<u32>,
+    /// Per-block bitmap of wavefront cycle members: they always execute in
+    /// their layer and re-run every wavefront round until the values stop
+    /// changing (delta-cycle semantics).
+    pub cycle_member_bits: Vec<u32>,
 }
 
 impl Program {
@@ -850,6 +857,8 @@ mod tests {
             block_reads_offs: Vec::new(),
             block_reads: Vec::new(),
             max_comb_layer: 0,
+            dynamic_read_bits: Vec::new(),
+            cycle_member_bits: Vec::new(),
         };
         program.finalize();
         assert_eq!(program.insn_words().len(), 2 * INSN_WORDS);

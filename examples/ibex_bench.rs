@@ -156,6 +156,19 @@ fn main() {
         program.max_comb_layer,
         program.block_reads.len()
     );
+    println!(
+        "prune-tables: cycle_members={} dynamic_reads={}",
+        program
+            .cycle_member_bits
+            .iter()
+            .map(|w| w.count_ones())
+            .sum::<u32>(),
+        program
+            .dynamic_read_bits
+            .iter()
+            .map(|w| w.count_ones())
+            .sum::<u32>()
+    );
 
     // init image: pack each signal's time-zero value into its image slot at
     // `signals[i].offset`, filling `words` little-endian u32 chunks. The
