@@ -188,6 +188,12 @@ const OP_WMUL64: u32 = 102u;
 const OP_FINISH: u32 = 103u;
 const OP_WSHL: u32 = 104u;
 const OP_WSHR: u32 = 105u;
+// Compile-time fused pairs (peephole::optimize).
+const OP_CONST2: u32 = 106u;
+const OP_CONSTLOADSIG: u32 = 107u;
+const OP_CONSTSTORE: u32 = 108u;
+const OP_SIGSTORE: u32 = 109u;
+const OP_LOADSIGBRNZ: u32 = 110u;
 const OP_WRANGEFROMW: u32 = 65u;
 const OP_WBITFROMW: u32 = 66u;
 const OP_WFROMN: u32 = 67u;
@@ -278,7 +284,7 @@ fn failure_stride() -> u32 { return 1u + P.n_checks * 6u; }
 // Every mask accessor is a zero no-op on the two-state path. Register,
 // wide-bank and NBA masks remain in private storage on this placement; only
 // SX is mirrored back to the signal mask buffer after dispatch.
-fn four() -> u32 { return P.four_state; }
+fn four() -> u32 { return @XEZIM_FOUR_STATE@u; }
 fn sxget(i: u32) -> u32 {
     if (four() == 0u) { return 0u; }
     return SX[i];
@@ -1250,6 +1256,44 @@ fn run_block(bi: u32) -> u32 {
             }
             case OP_FINISH: {
                 return ST_FINISH;
+            }
+            // ---- Compile-time fused pairs (peephole::optimize) ----
+            case OP_CONST2: {
+                R[f0] = f1;
+                rxset(f0, 0u);
+                R[f2] = f3;
+                rxset(f2, 0u);
+            }
+            case OP_CONSTLOADSIG: {
+                R[f0] = f1;
+                rxset(f0, 0u);
+                let off = sig_off(f3);
+                R[f2] = S[off];
+                rxset(f2, sxget(off));
+            }
+            case OP_CONSTSTORE: {
+                R[f0] = f1;
+                rxset(f0, 0u);
+                store_sig(f2, f1, f3);
+                sxset(sig_off(f2), 0u);
+            }
+            case OP_SIGSTORE: {
+                let off = sig_off(f1);
+                let v = S[off];
+                let ax = sxget(off);
+                R[f0] = v;
+                rxset(f0, ax);
+                store_sig(f2, v, f3);
+                sxset(sig_off(f2), ax & f3);
+            }
+            case OP_LOADSIGBRNZ: {
+                let off = sig_off(f1);
+                let v = S[off];
+                R[f0] = v;
+                rxset(f0, sxget(off));
+                if (v != 0u) {
+                    np = f2;
+                }
             }
             case OP_CONST: {
                 R[f0] = f1;

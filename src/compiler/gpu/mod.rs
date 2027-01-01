@@ -21,6 +21,7 @@ pub mod ir;
 pub mod layer;
 pub mod lower;
 pub mod manifest;
+pub mod peephole;
 pub mod refcpu;
 
 #[cfg(feature = "gpu")]
@@ -161,19 +162,28 @@ mod tests {
     #[test]
     fn shader_parses() {
         for (name, src) in [("shader.wgsl", SHADER), ("shader_mem.wgsl", SHADER_MEM)] {
-            let module = match naga::front::wgsl::parse_str(src) {
-                Ok(m) => m,
-                Err(e) => panic!("{name}: WGSL parse error: {}", e.emit_to_string(src)),
-            };
-            // Parsing alone would accept a shader the driver then rejects (wrong
-            // binding types, uniform layout, entry point signature), so validate
-            // the module the way `create_shader_module` will.
-            let mut validator = naga::valid::Validator::new(
-                naga::valid::ValidationFlags::all(),
-                naga::valid::Capabilities::all(),
-            );
-            if let Err(e) = validator.validate(&module) {
-                panic!("{name}: WGSL validation error: {e:?}");
+            // The driver bakes design-dependent constants into the source
+            // before creating the shader module, so validate the specialized
+            // form for both two-state and four-state designs.
+            for four in [0u32, 1u32] {
+                let specialized = src
+                    .replace("@XEZIM_FOUR_STATE@", &four.to_string())
+                    .replace("@XEZIM_OLDW_WORDS@", "2")
+                    .replace("@XEZIM_PRIVATE_REGS@", "1");
+                let module = match naga::front::wgsl::parse_str(&specialized) {
+                    Ok(m) => m,
+                    Err(e) => panic!(
+                        "{name} (four={four}): WGSL parse error: {}",
+                        e.emit_to_string(&specialized)
+                    ),
+                };
+                let mut validator = naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::all(),
+                );
+                if let Err(e) = validator.validate(&module) {
+                    panic!("{name} (four={four}): WGSL validation error: {e:?}");
+                }
             }
         }
     }

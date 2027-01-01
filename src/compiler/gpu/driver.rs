@@ -116,6 +116,10 @@ struct MemPrivateLayout {
     oldw_words: u32,
     private_regs_words: u32,
     private_regs: u32,
+    /// Compile-time X/Z-plane specialization. `four()` is baked into the WGSL
+    /// source so two-state pipelines eliminate every unknown-mask branch and
+    /// plane access, without a per-instruction runtime uniform load.
+    four_state: u32,
 }
 
 /// Conservative per-thread private budget (20 KiB of u32 words), leaving
@@ -140,6 +144,7 @@ fn mem_private_layout(program: &Program) -> MemPrivateLayout {
         oldw_words,
         private_regs_words,
         private_regs,
+        four_state: u32::from(program.four_state),
     }
 }
 
@@ -774,6 +779,7 @@ pub fn run_batch_with_commands_and_workgroup(
             oldw_words: 1,
             private_regs_words: 1,
             private_regs: 0,
+            four_state: u32::from(program.four_state),
         }
     };
     let workgroup_marker = format!("@workgroup_size({workgroup})");
@@ -786,6 +792,15 @@ pub fn run_batch_with_commands_and_workgroup(
             placement.label()
         )));
     }
+    // Bake the design's four-state flag into `four()` so two-state pipelines
+    // eliminate every X/Z branch and plane access at shader compile time.
+    if !wgsl_source.contains("@XEZIM_FOUR_STATE@") {
+        return Err(GpuError::Shader(format!(
+            "four-state specialization marker not found in {} kernel",
+            placement.label()
+        )));
+    }
+    wgsl_source = wgsl_source.replace("@XEZIM_FOUR_STATE@", &layout.four_state.to_string());
     if placement == Placement::Memory {
         if !wgsl_source.contains("@XEZIM_OLDW_WORDS@")
             || !wgsl_source.contains("@XEZIM_PRIVATE_REGS@")

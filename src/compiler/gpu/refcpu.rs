@@ -582,6 +582,59 @@ impl<'a> Lane<'a> {
             match Op::from_code(insn.op) {
                 Some(Op::Halt) => return ST_OK,
                 Some(Op::Finish) => return ST_FINISH,
+                // ---- Compile-time fused pairs (peephole::optimize) ----
+                Some(Op::Const2) => {
+                    self.regs[f[0] as usize] = f[1];
+                    self.regs[f[2] as usize] = f[3];
+                    if four {
+                        self.set_rxz(f[0], 0);
+                        self.set_rxz(f[2], 0);
+                    }
+                }
+                Some(Op::ConstLoadSig) => {
+                    self.regs[f[0] as usize] = f[1];
+                    if four {
+                        self.set_rxz(f[0], 0);
+                    }
+                    let idx = self.sig_idx(f[3], 0);
+                    self.regs[f[2] as usize] = self.sigs[idx];
+                    if four {
+                        self.set_rxz(f[2], self.sigs_xz[idx]);
+                    }
+                }
+                Some(Op::ConstStore) => {
+                    self.regs[f[0] as usize] = f[1];
+                    if four {
+                        self.set_rxz(f[0], 0);
+                    }
+                    self.store_sig(f[2], f[1], f[3]);
+                    if four {
+                        self.store_sig_xz(f[2], 0, f[3]);
+                    }
+                }
+                Some(Op::SigStore) => {
+                    let idx = self.sig_idx(f[1], 0);
+                    let v = self.sigs[idx];
+                    self.regs[f[0] as usize] = v;
+                    if four {
+                        self.set_rxz(f[0], self.sigs_xz[idx]);
+                    }
+                    self.store_sig(f[2], v, f[3]);
+                    if four {
+                        self.store_sig_xz(f[2], self.sigs_xz[idx], f[3]);
+                    }
+                }
+                Some(Op::LoadSigBrNz) => {
+                    let idx = self.sig_idx(f[1], 0);
+                    let v = self.sigs[idx];
+                    self.regs[f[0] as usize] = v;
+                    if four {
+                        self.set_rxz(f[0], self.sigs_xz[idx]);
+                    }
+                    if v != 0 {
+                        next = f[2];
+                    }
+                }
                 Some(Op::Const) => {
                     self.regs[f[0] as usize] = f[1];
                     if four {

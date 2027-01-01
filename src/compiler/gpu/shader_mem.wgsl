@@ -169,6 +169,12 @@ const OP_WMUL64: u32 = 102u;
 const OP_FINISH: u32 = 103u;
 const OP_WSHL: u32 = 104u;
 const OP_WSHR: u32 = 105u;
+// Compile-time fused pairs (peephole::optimize).
+const OP_CONST2: u32 = 106u;
+const OP_CONSTLOADSIG: u32 = 107u;
+const OP_CONSTSTORE: u32 = 108u;
+const OP_SIGSTORE: u32 = 109u;
+const OP_LOADSIGBRNZ: u32 = 110u;
 const OP_WRANGEFROMW: u32 = 65u;
 const OP_WBITFROMW: u32 = 66u;
 const OP_WFROMN: u32 = 67u;
@@ -400,7 +406,7 @@ fn nset(i: u32, v: u32) {
 // one-word bindings are never indexed beyond their single word.
 
 fn four() -> u32 {
-    return P.four_state;
+    return @XEZIM_FOUR_STATE@u;
 }
 fn sxget(i: u32) -> u32 {
     if (four() == 0u) { return 0u; }
@@ -1601,6 +1607,44 @@ fn run_block(bi: u32) -> u32 {
             }
             case OP_FINISH: {
                 return ST_FINISH;
+            }
+            // ---- Compile-time fused pairs (peephole::optimize) ----
+            case OP_CONST2: {
+                rset(f0, f1);
+                rxset(f0, 0u);
+                rset(f2, f3);
+                rxset(f2, 0u);
+            }
+            case OP_CONSTLOADSIG: {
+                rset(f0, f1);
+                rxset(f0, 0u);
+                let off = sig_off(f3);
+                rset(f2, sget(off));
+                rxset(f2, sxget(off));
+            }
+            case OP_CONSTSTORE: {
+                rset(f0, f1);
+                rxset(f0, 0u);
+                store_sig(f2, f1, f3);
+                sxset(sig_off(f2), 0u);
+            }
+            case OP_SIGSTORE: {
+                let off = sig_off(f1);
+                let v = sget(off);
+                let ax = sxget(off);
+                rset(f0, v);
+                rxset(f0, ax);
+                store_sig(f2, v, f3);
+                sxset(sig_off(f2), ax & f3);
+            }
+            case OP_LOADSIGBRNZ: {
+                let off = sig_off(f1);
+                let v = sget(off);
+                rset(f0, v);
+                rxset(f0, sxget(off));
+                if (v != 0u) {
+                    np = f2;
+                }
             }
             case OP_CONST: {
                 rset(f0, f1);

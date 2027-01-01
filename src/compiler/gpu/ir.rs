@@ -22,7 +22,7 @@
 
 /// ABI version. Bumped whenever record layout or opcode meaning changes;
 /// a cached program with a different version must be relowered.
-pub const ABI_VERSION: u32 = 18;
+pub const ABI_VERSION: u32 = 19;
 
 /// Shader instruction record width: two 16-byte-aligned `vec4<u32>` words
 /// (`op, f0..f4` plus 2 padding words) for coalesced 128-bit loads.
@@ -338,6 +338,20 @@ pub enum Op {
     WShl = 104,
     /// `wreg[d] = wreg[a] >> regs[b]` (logical), masked to `f[3]` bits.
     WShr = 105,
+
+    // ---- Compile-time fused pairs (peephole::optimize) -------------------
+    // These are emitted only by the host-side peephole pass after lowering;
+    // each is bit-for-bit equivalent to its constituent pair.
+    /// `Const d1,v1; Const d2,v2`: `f=[d1, v1, d2, v2, 0]`.
+    Const2 = 106,
+    /// `Const d1,v1; LoadSig d2,sig`: `f=[d1, v1, d2, sig, 0]`.
+    ConstLoadSig = 107,
+    /// `Const d,v; Store sig,d,mask`: `f=[d, v, sig, mask, 0]`.
+    ConstStore = 108,
+    /// `LoadSig d,sig; Store sig2,d,mask`: `f=[d, sig, sig2, mask, 0]`.
+    SigStore = 109,
+    /// `LoadSig d,sig; BrNz d,t`: `f=[d, sig, t, 0, 0]`.
+    LoadSigBrNz = 110,
 }
 
 impl Op {
@@ -348,7 +362,7 @@ impl Op {
     /// Decode, or `None` for a word this build does not know. A shader that
     /// sees such a word faults instead of skipping it.
     pub fn from_code(code: u32) -> Option<Op> {
-        if code > Op::WShr.code() {
+        if code > Op::LoadSigBrNz.code() {
             return None;
         }
         // SAFETY-free: the enum is `repr(u32)` with contiguous discriminants
@@ -874,8 +888,8 @@ mod tests {
         program.finalize();
         let words = program.insn_words();
         assert_eq!(words.len(), 2 * INSN_WORDS);
-        assert_eq!(&words[6..11], &[1, 1, 7, 0, 0]);
-        assert_eq!(&words[14..16], &[0, 0]);
+        assert_eq!(&words[INSN_WORDS..INSN_WORDS + 5], &[1, 1, 7, 0, 0]);
+        assert_eq!(&words[INSN_WORDS + 5..2 * INSN_WORDS], &[0, 0, 0]);
         assert_eq!(program.block_words().len(), 6);
         assert_eq!(program.sig_widths(), vec![8]);
     }

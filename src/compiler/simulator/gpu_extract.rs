@@ -1089,6 +1089,7 @@ impl Simulator {
             for p in &pending {
                 for insn in &p.insns {
                     let dst = match Op::from_code(insn.op) {
+                        Some(Op::ConstStore) | Some(Op::SigStore) => Some(insn.f[2]),
                         Some(Op::Store)
                         | Some(Op::RangeStore)
                         | Some(Op::WStore)

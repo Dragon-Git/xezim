@@ -164,9 +164,19 @@ pub(crate) fn block_reads_writes(
         match Op::from_code(insn.op) {
             // ---- signal-plane reads ------------------------------------
             Some(Op::LoadSig)
-            | Some(Op::WLoadSig) => {
+            | Some(Op::WLoadSig)
+            | Some(Op::LoadSigBrNz) => {
                 let sw = width(f[1]);
                 push_range(reads, f[1], 0, sw.saturating_sub(1));
+            }
+            Some(Op::ConstLoadSig) => {
+                let sw = width(f[3]);
+                push_range(reads, f[3], 0, sw.saturating_sub(1));
+            }
+            Some(Op::SigStore) => {
+                let sw = width(f[1]);
+                push_range(reads, f[1], 0, sw.saturating_sub(1));
+                push_range(writes, f[2], 0, f[3].count_ones().saturating_sub(1));
             }
             Some(Op::SigBit) | Some(Op::SigBitWide) => {
                 push_range(reads, f[1], f[2], f[2]);
@@ -202,6 +212,9 @@ pub(crate) fn block_reads_writes(
             // ---- blocking (plane) writes --------------------------------
             Some(Op::Store) => {
                 push_range(writes, f[0], 0, f[2].count_ones().saturating_sub(1));
+            }
+            Some(Op::ConstStore) => {
+                push_range(writes, f[2], 0, f[3].count_ones().saturating_sub(1));
             }
             Some(Op::RangeStore) => {
                 push_range(writes, f[0], f[2], f[1]);
@@ -315,7 +328,8 @@ pub(crate) fn block_reads_writes(
             | Some(Op::WMul64)
             | Some(Op::Finish)
             | Some(Op::WShl)
-            | Some(Op::WShr) => {}
+            | Some(Op::WShr)
+            | Some(Op::Const2) => {}
             // Unknown opcode or a future plane-touching op: fail loudly here
             // instead of silently mis-ordering settle blocks.
             other => panic!(

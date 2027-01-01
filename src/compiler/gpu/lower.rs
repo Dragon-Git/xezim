@@ -372,6 +372,9 @@ pub fn lower_block(block: &crate::compiler::bytecode::TwoStateBlock) -> Result<A
             .ok_or(Reject::Opcode("case table target outside block"))?;
         lw.jump_words[slot as usize] = mapped;
     }
+    // Fuse the highest-frequency adjacent pairs and drop the redundant
+    // trailing Halt, remapping all PC fields and case-jump table entries.
+    super::peephole::optimize(&mut lw.out, &mut lw.jump_words);
     let widest_scalar64 = lw
         .widths
         .iter()
