@@ -826,8 +826,35 @@ next optimization: dirty-word-level net-change tracking instead of full
 plane snapshots. Suite 108/108 (all Private/Memory differential tests run
 the wavefront path).
 
+### 2.4.9 Dirty-word net-change snapshots
 
+Whole-plane snapshots are replaced by per-word lazy snapshots:
 
+* `sset` records the *pre-pass* value of a plane word the first time the word
+  actually changes in the current pass (`snap_touch`: saves the old value to
+  settle_shadow / settle_snap and sets a bit in a third per-lane bitmap
+  region `snap_touched`, `dirty_stride = 3 * dirty_words`).
+* `snap_net()` scans only the touched bitmap (251 words for sig_stride 8030,
+  and within it only the words actually touched) and compares each touched
+  word with its saved pre-pass value; it clears the bitmap as it goes.
+  Semantics are identical to the whole-plane compare: a clear-then-rewrite
+  block touches the word but ends on the saved value, so net = 0.
+* The touched bitmap is cleared on entry to the prune block so pre-settle
+  writes (NBA commit, clocked blocks, pokes) cannot leak into the first
+  pass's baseline.
+* `git` history / suite: 108/108.
+
+Short-run measurement (`XEZIM_BENCH_CYCLES=200`, Memory placement, release):
+
+| | plane snapshot | dirty-word snapshot | speedup |
+|---|---|---|---|
+| GPU single lane (warm runs) | 9.51 ms/cycle | **5.81 ms/cycle** | **1.63×** |
+| GPU 8 lanes × 200 cycles | 2.19 s | 1.25 s | 1.75× |
+| GPU 64 lanes × 200 cycles | 3.12 s | 1.53 s | 2.04× |
+
+All runs `status=0` at `stop_cycle=200`. Remaining GPU cost is now dominated
+by the per-layer dirty-bitmap merges in `wf_pass` (dirty_words words per
+layer per round, 19 layers) and block execution itself.
 
 
 ## 3. Correctness evidence

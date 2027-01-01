@@ -1200,7 +1200,8 @@ pub fn run_batch_with_commands_and_workgroup(
     prune_tables.extend_from_slice(&program.cycle_member_bits);
     let prune_buf = table_buf("xezim-prune-tables", &prune_tables);
     let dirty_words_u32 = ((sig_stride + 31) / 32).max(1);
-    let dirty_stride = dirty_words_u32 * 2;
+    // Three bitmap regions per lane: dirty, dirty_next, snap-touched.
+    let dirty_stride = dirty_words_u32 * 3;
     let dirty_init = vec![0u32; lanes as usize * dirty_stride as usize];
     let dirty_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("xezim-prune-dirty"),

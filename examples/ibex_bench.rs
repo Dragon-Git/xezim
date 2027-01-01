@@ -189,7 +189,11 @@ fn main() {
     }
 
     // ---- device run to $finish --------------------------------------------
-    const RUN_CYCLES: u32 = 20000;
+    // XEZIM_BENCH_CYCLES overrides the run length for quick experiments.
+    let run_cycles: u32 = std::env::var("XEZIM_BENCH_CYCLES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20000);
     let mut run_stats: Vec<f64> = Vec::new();
     let mut stop_cycles = 0u32;
     let mut stop_status = 0u32;
@@ -197,7 +201,7 @@ fn main() {
         let n: u32 = std::env::var("XEZIM_REF_CYCLES")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(RUN_CYCLES);
+            .unwrap_or(run_cycles);
         let ref_run = refcpu::run_lane(program, &init, n);
         let o = ref_run.outcome.expect("outcome");
         println!("refcpu {n} cycles: status={} fault_pc={}", o.status, o.fault_pc);
@@ -223,7 +227,7 @@ fn main() {
     for rep in 0..3 {
         let t = Instant::now();
         let (batch, _info) = design
-            .run_batch_with(&[init.clone()], 1, RUN_CYCLES, 500, driver::Placement::Memory)
+            .run_batch_with(&[init.clone()], 1, run_cycles, 500, driver::Placement::Memory)
             .expect("gpu batch");
         let dt = t.elapsed();
         let o = &batch.lanes[0];
@@ -242,7 +246,7 @@ fn main() {
 
     // ---- refcpu baseline ---------------------------------------------------
     let t = Instant::now();
-    let ref_run = refcpu::run_lane(program, &init, RUN_CYCLES);
+    let ref_run = refcpu::run_lane(program, &init, run_cycles);
     let ref_time = t.elapsed();
     let ref_out = ref_run.outcome.expect("refcpu outcome");
     println!(
@@ -256,21 +260,22 @@ fn main() {
     assert_eq!(stop_cycles, ref_out.cycles, "gpu/refcpu stop cycle disagree");
 
     // ---- multi-lane throughput --------------------------------------------
+    let tp_cycles = run_cycles.min(1000);
     for lanes in [8u32, 64] {
         let t = Instant::now();
         let (batch, _info) = design
             .run_batch_with(
                 &[init.clone()],
                 lanes,
-                1000,
+                tp_cycles,
                 500,
                 driver::Placement::Memory,
             )
             .expect("gpu batch");
         let dt = t.elapsed();
-        let lane_cycles = lanes as f64 * 1000.0;
+        let lane_cycles = lanes as f64 * tp_cycles as f64;
         println!(
-            "gpu throughput lanes={lanes} cycles=1000: wall={:.3} s -> {:.2} M lane-cycles/s (status lane0={})",
+            "gpu throughput lanes={lanes} cycles={tp_cycles}: wall={:.3} s -> {:.2} M lane-cycles/s (status lane0={})",
             dt.as_secs_f64(),
             lane_cycles / dt.as_secs_f64() / 1e6,
             batch.lanes[0].status
@@ -301,7 +306,7 @@ fn main() {
 
     // ---- final-state agreement ---------------------------------------------
     let (batch, _info) = design
-        .run_batch_with(&[init], 1, RUN_CYCLES, 500, driver::Placement::Memory)
+        .run_batch_with(&[init], 1, run_cycles, 500, driver::Placement::Memory)
         .expect("gpu batch");
     let gpu_words = batch.lane_signals(0).to_vec();
     let mut agree = 0usize;

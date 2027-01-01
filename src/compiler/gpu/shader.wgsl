@@ -281,10 +281,46 @@ fn sxset(i: u32, v: u32) {
     }
 }
 fn sset(i: u32, v: u32) {
-    if (S[i] != v) {
+    let old = S[i];
+    if (old != v) {
+        snap_touch(i, old);
         S[i] = v;
         mark_dirty(i);
     }
+}
+// Dirty-word snapshot: the first value change of a plane word within the
+// current settle pass saves its pre-pass value into settle_snap and marks the
+// word in a per-lane touched bitmap; the net-change check scans only touched
+// words instead of copying and comparing the whole signal plane.
+fn snap_touch(idx: u32, old: u32) {
+    if (P.n_prune != 0u) {
+        let sbase = lane * P.dirty_stride + 2u * P.dirty_words;
+        let w = idx / 32u;
+        let bit = 1u << (idx % 32u);
+        let cur = prune_dirty[sbase + w];
+        if ((cur & bit) == 0u) {
+            prune_dirty[sbase + w] = cur | bit;
+            settle_snap[lane * P.sig_stride * 2u + idx] = old;
+        }
+    }
+}
+fn snap_net() -> u32 {
+    let sbase = lane * P.dirty_stride + 2u * P.dirty_words;
+    let img = lane * P.sig_stride * 2u;
+    var net = 0u;
+    for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
+        var bits = prune_dirty[sbase + w];
+        if (bits == 0u) { continue; }
+        prune_dirty[sbase + w] = 0u;
+        loop {
+            let b = countTrailingZeros(bits);
+            let idx = w * 32u + b;
+            if (settle_snap[img + idx] != S[idx]) { net = 1u; }
+            bits = bits & (bits - 1u);
+            if (bits == 0u) { break; }
+        }
+    }
+    return net;
 }
 fn mark_dirty(idx: u32) {
     if (P.n_prune != 0u) {
@@ -2643,10 +2679,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // but leaves the net plane unchanged, so event side-effects
             // cannot drive the fixed point. Mirrors the refcpu oracle.
             let dbase = lane * P.dirty_stride;
-            let img = lane * P.sig_stride * 2u;
             for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
                 prune_dirty[dbase + w] = prune_dirty[dbase + w] | prune_dirty[dbase + P.dirty_words + w];
                 prune_dirty[dbase + P.dirty_words + w] = 0u;
+                prune_dirty[dbase + 2u * P.dirty_words + w] = 0u;
             }
             var has_cyc = 0u;
             let cyc_words = (P.n_blocks + 31u) / 32u;
@@ -2659,10 +2695,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             loop {
                 round = round + 1u;
                 if (round > P.max_settle) { break; }
-                var net = 0u;
-                for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
-                    settle_snap[img + i] = S[i];
-                }
                 for (var layer: u32 = 0u; layer < acyc_end; layer = layer + 1u) {
                     let rc = wf_pass(tables[P.t_layer_off + layer], tables[P.t_layer_off + layer + 1u], dbase, first, false);
                     if (rc != ST_OK) {
@@ -2673,10 +2705,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                 }
                 if (status != ST_OK) { break; }
-                for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
-                    if (settle_snap[img + i] != S[i]) { net = 1u; break; }
-                }
-                var outer_net = net;
+                var outer_net = snap_net();
                 if (has_cyc != 0u) {
                     let clo = tables[P.t_layer_off + acyc_end];
                     let chi = tables[P.t_layer_off + acyc_end + 1u];
@@ -2684,9 +2713,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     loop {
                         inner = inner + 1u;
                         if (inner > P.max_settle) { break; }
-                for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
-                    settle_snap[img + i] = S[i];
-                }
                         let rc = wf_pass(clo, chi, dbase, false, true);
                         if (rc != ST_OK) {
                             status = rc;
@@ -2694,11 +2720,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                             cycles = fault_cycle;
                             break;
                         }
-                        net = 0u;
-                for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
-                    if (settle_snap[img + i] != S[i]) { net = 1u; break; }
-                }
-                        if (net == 0u) { break; }
+                        if (snap_net() == 0u) { break; }
                         outer_net = 1u;
                     }
                     if (status != ST_OK) { break; }
