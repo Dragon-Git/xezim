@@ -490,6 +490,9 @@ fn kernel_matches_reference_on_random_programs() {
         max_comb_layer: 0,
         dynamic_read_bits: Vec::new(),
         cycle_member_bits: Vec::new(),
+        block_layer: Vec::new(),
+        word_readers_offs: Vec::new(),
+        word_readers: Vec::new(),
         };
         program.finalize();
         let init: Vec<u32> = (0..n_sigs)
@@ -561,6 +564,9 @@ fn fault_status_and_cycles_persist_across_chunks() {
     max_comb_layer: 0,
     dynamic_read_bits: Vec::new(),
     cycle_member_bits: Vec::new(),
+    block_layer: Vec::new(),
+    word_readers_offs: Vec::new(),
+    word_readers: Vec::new(),
     };
     program.finalize();
     let init = vec![0u32];
@@ -718,6 +724,9 @@ fn wide_feature_program(width: u32) -> (ir::Program, Vec<u32>) {
     max_comb_layer: 0,
     dynamic_read_bits: Vec::new(),
     cycle_member_bits: Vec::new(),
+    block_layer: Vec::new(),
+    word_readers_offs: Vec::new(),
+    word_readers: Vec::new(),
     };
     program.blocks[0].len = program.insns.len() as u32;
     program.finalize();
@@ -1031,6 +1040,9 @@ fn wide_random_programs_match_reference_on_both_kernels() {
             max_comb_layer: 0,
             dynamic_read_bits: Vec::new(),
             cycle_member_bits: Vec::new(),
+            block_layer: Vec::new(),
+            word_readers_offs: Vec::new(),
+            word_readers: Vec::new(),
             };
             program.blocks[0].len = program.insns.len() as u32;
             program.finalize();
@@ -1096,6 +1108,9 @@ fn wide_range_fill_matches_reference_on_both_kernels() {
         max_comb_layer: 0,
         dynamic_read_bits: Vec::new(),
         cycle_member_bits: Vec::new(),
+        block_layer: Vec::new(),
+        word_readers_offs: Vec::new(),
+        word_readers: Vec::new(),
         };
         program.blocks[0].len = program.insns.len() as u32;
         program.finalize();
@@ -2012,6 +2027,9 @@ fn direct_program(
     max_comb_layer: 0,
     dynamic_read_bits: Vec::new(),
     cycle_member_bits: Vec::new(),
+    block_layer: Vec::new(),
+    word_readers_offs: Vec::new(),
+    word_readers: Vec::new(),
     };
     program.finalize();
     program
@@ -2061,6 +2079,9 @@ fn direct_four_state_program(
     max_comb_layer: 0,
     dynamic_read_bits: Vec::new(),
     cycle_member_bits: Vec::new(),
+    block_layer: Vec::new(),
+    word_readers_offs: Vec::new(),
+    word_readers: Vec::new(),
     };
     program.finalize();
     program
@@ -2114,6 +2135,9 @@ fn direct_four_state_packed_program(
     max_comb_layer: 0,
     dynamic_read_bits: Vec::new(),
     cycle_member_bits: Vec::new(),
+    block_layer: Vec::new(),
+    word_readers_offs: Vec::new(),
+    word_readers: Vec::new(),
     };
     program.finalize();
     program
@@ -2207,6 +2231,9 @@ fn direct_four_state_wide_program(
     max_comb_layer: 0,
     dynamic_read_bits: Vec::new(),
     cycle_member_bits: Vec::new(),
+    block_layer: Vec::new(),
+    word_readers_offs: Vec::new(),
+    word_readers: Vec::new(),
     };
     program.finalize();
     program
@@ -3830,6 +3857,9 @@ fn elem_program(
     max_comb_layer: 0,
     dynamic_read_bits: Vec::new(),
     cycle_member_bits: Vec::new(),
+    block_layer: Vec::new(),
+    word_readers_offs: Vec::new(),
+    word_readers: Vec::new(),
     };
     program.finalize();
     program
@@ -3880,6 +3910,9 @@ fn wide_elem_program(
     max_comb_layer: 0,
     dynamic_read_bits: Vec::new(),
     cycle_member_bits: Vec::new(),
+    block_layer: Vec::new(),
+    word_readers_offs: Vec::new(),
+    word_readers: Vec::new(),
     };
     program.finalize();
     program
@@ -3942,6 +3975,9 @@ fn packed_program(
     max_comb_layer: 0,
     dynamic_read_bits: Vec::new(),
     cycle_member_bits: Vec::new(),
+    block_layer: Vec::new(),
+    word_readers_offs: Vec::new(),
+    word_readers: Vec::new(),
     };
     program.finalize();
     program.validate().expect("packed program metadata");
@@ -3999,6 +4035,9 @@ fn wide_packed_program(
     max_comb_layer: 0,
     dynamic_read_bits: Vec::new(),
     cycle_member_bits: Vec::new(),
+    block_layer: Vec::new(),
+    word_readers_offs: Vec::new(),
+    word_readers: Vec::new(),
     };
     program.finalize();
     program.validate().expect("wide packed program metadata");
@@ -4059,6 +4098,9 @@ fn wide_four_state_packed_program(
     max_comb_layer: 0,
     dynamic_read_bits: Vec::new(),
     cycle_member_bits: Vec::new(),
+    block_layer: Vec::new(),
+    word_readers_offs: Vec::new(),
+    word_readers: Vec::new(),
     };
     program.finalize();
     program
@@ -4850,6 +4892,9 @@ fn packed_ram_multiple_segments_remain_isolated_on_memory() {
     max_comb_layer: 0,
     dynamic_read_bits: Vec::new(),
     cycle_member_bits: Vec::new(),
+    block_layer: Vec::new(),
+    word_readers_offs: Vec::new(),
+    word_readers: Vec::new(),
     };
     program.finalize();
     program
@@ -6306,6 +6351,9 @@ fn topo_reversed_block_order_settle_matches_legacy() {
     max_comb_layer: 0,
     dynamic_read_bits: Vec::new(),
     cycle_member_bits: Vec::new(),
+    block_layer: Vec::new(),
+    word_readers_offs: Vec::new(),
+    word_readers: Vec::new(),
     };
     p.finalize();
     let layering = layer::build(&p);

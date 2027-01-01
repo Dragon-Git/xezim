@@ -515,6 +515,12 @@ pub struct Program {
     /// their layer and re-run every wavefront round until the values stop
     /// changing (delta-cycle semantics).
     pub cycle_member_bits: Vec<u32>,
+    /// Per-block topological layer (clocked blocks = 0).
+    pub block_layer: Vec<u32>,
+    /// Reverse of `block_reads`: plane word -> reader comb blocks in
+    /// `(layer, block)` order. Enables sparse dirty-word event dispatch.
+    pub word_readers_offs: Vec<u32>,
+    pub word_readers: Vec<u32>,
 }
 
 impl Program {
@@ -859,6 +865,9 @@ mod tests {
             max_comb_layer: 0,
             dynamic_read_bits: Vec::new(),
             cycle_member_bits: Vec::new(),
+            block_layer: Vec::new(),
+            word_readers_offs: Vec::new(),
+            word_readers: Vec::new(),
         };
         program.finalize();
         assert_eq!(program.insn_words().len(), 2 * INSN_WORDS);

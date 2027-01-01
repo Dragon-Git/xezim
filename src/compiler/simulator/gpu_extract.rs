@@ -1427,6 +1427,9 @@ impl Simulator {
             max_comb_layer: 0,
             dynamic_read_bits: Vec::new(),
             cycle_member_bits: Vec::new(),
+            block_layer: Vec::new(),
+            word_readers_offs: Vec::new(),
+            word_readers: Vec::new(),
         };
         // A wide-signal NBA-only block has no wide register op, so the lowerer
         // leaves `reg_words` at 0; its NBA snapshot still needs one slot per
@@ -1463,6 +1466,9 @@ impl Simulator {
         program.max_comb_layer = layering.max_comb_layer;
         program.dynamic_read_bits = layering.dynamic_read_bits;
         program.cycle_member_bits = layering.cycle_member_bits;
+        program.block_layer = layering.block_layer;
+        program.word_readers_offs = layering.word_readers_offs;
+        program.word_readers = layering.word_readers;
         if layering.has_cycle {
             // Report each cycle block's actual read/write signal names so the
             // cycle can be traced back to RTL.

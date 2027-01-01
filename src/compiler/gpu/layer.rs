@@ -78,6 +78,11 @@ pub struct Layering {
     /// ranges. Empty on cycle fallback.
     pub block_reads_offs: Vec<u32>,
     pub block_reads: Vec<u32>,
+    /// Reverse of `block_reads`: CSR from a plane word index to the comb
+    /// blocks that read it, in `(layer, block)` order. Used by the sparse
+    /// dirty-word / active-block-list wavefront scheduler.
+    pub word_readers_offs: Vec<u32>,
+    pub word_readers: Vec<u32>,
 }
 
 /// Signal-id range an element descriptor addresses, or `None` for packed RAM
@@ -413,6 +418,8 @@ pub fn build(program: &Program) -> Layering {
             layer_blocks: Vec::new(),
             block_reads_offs: vec![0; program.blocks.len() + 1],
             block_reads: Vec::new(),
+            word_readers_offs: Vec::new(),
+            word_readers: Vec::new(),
         };
     }
 
@@ -662,6 +669,29 @@ pub fn build(program: &Program) -> Layering {
         block_layer[b] = l;
     }
 
+    // Reverse index: plane word -> reader blocks in (layer, block) order.
+    // `order` is sorted by (layer, block), so walking it yields each word's
+    // readers already in execution order, with no duplicates (block_reads
+    // deduplicates each block's words).
+    // `block_reads` holds plane-word indices in 0..sig_stride (one bit per
+    // plane word in the runtime dirty bitmap), not bitmap u32-word indices.
+    let plane_words = program.sig_stride as usize;
+    let mut by_word: Vec<Vec<u32>> = vec![Vec::new(); plane_words];
+    for &(_l, bi) in &order {
+        let s = block_reads_offs[bi as usize] as usize;
+        let e = block_reads_offs[bi as usize + 1] as usize;
+        for &pw in &block_reads[s..e] {
+            by_word[pw as usize].push(bi);
+        }
+    }
+    let mut word_readers_offs = Vec::with_capacity(plane_words + 1);
+    let mut word_readers = Vec::new();
+    for readers in &by_word {
+        word_readers_offs.push(word_readers.len() as u32);
+        word_readers.extend_from_slice(readers);
+    }
+    word_readers_offs.push(word_readers.len() as u32);
+
     Layering {
         order: order.into_iter().map(|(_, b)| b).collect(),
         has_cycle,
@@ -688,6 +718,8 @@ pub fn build(program: &Program) -> Layering {
         layer_blocks,
         block_reads_offs,
         block_reads,
+        word_readers_offs,
+        word_readers,
     }
 }
 
@@ -740,6 +772,9 @@ mod tests {
             max_comb_layer: 0,
         dynamic_read_bits: Vec::new(),
         cycle_member_bits: Vec::new(),
+        block_layer: Vec::new(),
+        word_readers_offs: Vec::new(),
+        word_readers: Vec::new(),
         };
         p.finalize();
         p

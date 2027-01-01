@@ -238,6 +238,16 @@ struct Params {
     t_reads: u32,
     t_dyn_bits: u32,
     t_cyc_bits: u32,
+    t_word_readers_offs: u32,
+    t_word_readers: u32,
+    t_block_layer: u32,
+    active_seen_words: u32,
+    // Per-lane dirty_buf segment offsets (relative to lane * dirty_stride).
+    d_dirty_list: u32,
+    d_dirty_len: u32,
+    d_active_seen: u32,
+    d_layer_len: u32,
+    d_layer_blocks: u32,
 }
 
 /// Outcome of one lane after the chunked run finished.
@@ -611,9 +621,13 @@ pub fn run_batch_with_commands_and_workgroup(
         + program.mem_segs.len() as u64 * 4
         + command_words.len() as u64;
     let host_words = lanes as u64 * host_lane_words + host_pool_words;
-    if host_words > HOST_BATCH_WORDS {
+    let host_budget = std::env::var("XEZIM_HOST_BATCH_WORDS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(HOST_BATCH_WORDS);
+    if host_words > host_budget {
         return Err(GpuError::Limits(format!(
-            "host batch needs {host_words} words, above the {HOST_BATCH_WORDS}-word budget"
+            "host batch needs {host_words} words, above the {host_budget}-word budget"
         )));
     }
     let batch_start = Instant::now();
@@ -1198,10 +1212,25 @@ pub fn run_batch_with_commands_and_workgroup(
     prune_tables.extend_from_slice(&program.dynamic_read_bits);
     let t_cyc_bits = prune_tables.len() as u32;
     prune_tables.extend_from_slice(&program.cycle_member_bits);
+    let t_word_readers_offs = prune_tables.len() as u32;
+    prune_tables.extend_from_slice(&program.word_readers_offs);
+    let t_word_readers = prune_tables.len() as u32;
+    prune_tables.extend_from_slice(&program.word_readers);
+    let t_block_layer = prune_tables.len() as u32;
+    prune_tables.extend_from_slice(&program.block_layer);
     let prune_buf = table_buf("xezim-prune-tables", &prune_tables);
     let dirty_words_u32 = ((sig_stride + 31) / 32).max(1);
-    // Three bitmap regions per lane: dirty, dirty_next, snap-touched.
-    let dirty_stride = dirty_words_u32 * 3;
+    // Per-lane regions: dirty, dirty_next (unused), snap-touched,
+    // sparse dirty-word list + length, active-block seen bitmap,
+    // per-layer active block count, per-layer compressed active block list.
+    let active_seen_words = (program.blocks.len() as u32 + 31) / 32;
+    let d_dirty_list = dirty_words_u32 * 3;
+    // Sparse list stores plane-word indices (0..sig_stride), one per bit.
+    let d_dirty_len = d_dirty_list + sig_stride;
+    let d_active_seen = d_dirty_len + 1;
+    let d_layer_len = d_active_seen + active_seen_words;
+    let d_layer_blocks = d_layer_len + program.max_comb_layer;
+    let dirty_stride = d_layer_blocks + program.layer_blocks.len() as u32;
     let dirty_init = vec![0u32; lanes as usize * dirty_stride as usize];
     let dirty_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("xezim-prune-dirty"),
@@ -1390,6 +1419,15 @@ pub fn run_batch_with_commands_and_workgroup(
             t_reads,
             t_dyn_bits,
             t_cyc_bits,
+            t_word_readers_offs,
+            t_word_readers,
+            t_block_layer,
+            active_seen_words,
+            d_dirty_list,
+            d_dirty_len,
+            d_active_seen,
+            d_layer_len,
+            d_layer_blocks,
         };
         g.queue
             .write_buffer(&param_buf, 0, bytemuck::bytes_of(&params));

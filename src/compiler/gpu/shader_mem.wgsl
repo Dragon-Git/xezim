@@ -38,6 +38,15 @@ struct Params {
     t_reads: u32,
     t_dyn_bits: u32,
     t_cyc_bits: u32,
+    t_word_readers_offs: u32,
+    t_word_readers: u32,
+    t_block_layer: u32,
+    active_seen_words: u32,
+    d_dirty_list: u32,
+    d_dirty_len: u32,
+    d_active_seen: u32,
+    d_layer_len: u32,
+    d_layer_blocks: u32,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -322,8 +331,20 @@ fn snap_net() -> u32 {
 }
 fn mark_dirty(idx: u32) {
     if (P.n_prune != 0u) {
-        let base = lane * P.dirty_stride + P.dirty_words;
-        prune_dirty[base + idx / 32u] = prune_dirty[base + idx / 32u] | (1u << (idx % 32u));
+        let dbase = lane * P.dirty_stride;
+        let w = idx / 32u;
+        let bit = 1u << (idx % 32u);
+        let cur = prune_dirty[dbase + w];
+        if ((cur & bit) == 0u) {
+            prune_dirty[dbase + w] = cur | bit;
+            // Sparse dirty-word list: each plane word is appended once (as its
+            // plane-word index), so event dispatch visits only changed words.
+            let len = prune_dirty[dbase + P.d_dirty_len];
+            if (len < P.sig_stride) {
+                prune_dirty[dbase + P.d_dirty_list + len] = idx;
+                prune_dirty[dbase + P.d_dirty_len] = len + 1u;
+            }
+        }
         round_changed = 1u;
     }
 }
@@ -2801,33 +2822,49 @@ fn wmul_hi32(x: u32, y: u32) -> u32 {
 }
 
 
-// ---- Wavefront settle helpers -------------------------------------------
+// ---- Wavefront sparse event dispatch -------------------------------------
 // Split out of main to keep the entry function's local stack small (Metal
-// rejects oversized compute kernels). `always` runs every block in the range
-// unconditionally (the dedicated cycle layer).
-fn wf_pass(llo: u32, lhi: u32, dbase: u32, first: bool, always: bool) -> u32 {
-    for (var li: u32 = llo; li < lhi; li = li + 1u) {
-        let k = tables[P.t_layer_blocks + li];
-        var blk_active = always || first;
-        if (!blk_active) {
-            blk_active = ((tables[P.t_dyn_bits + k / 32u] >> (k % 32u)) & 1u) != 0u;
-        }
-        if (!blk_active) {
-            for (var r: u32 = tables[P.t_reads_offs + k]; r < tables[P.t_reads_offs + k + 1u]; r = r + 1u) {
-                let pw = tables[P.t_reads + r];
-                if ((prune_dirty[dbase + pw / 32u] & (1u << (pw % 32u))) != 0u) {
-                    blk_active = true;
-                    break;
-                }
-            }
-        }
-        if (!blk_active) { continue; }
-        let rc = run_block(k);
-        if (rc != ST_OK) { return rc; }
+// rejects oversized compute kernels). Active blocks are collected into a
+// per-layer compressed list driven by the sparse dirty-word list, so settle
+// never scans all blocks or merges the full dirty bitmap per layer.
+fn wf_push_block(b: u32, dbase: u32) {
+    let aw = b / 32u;
+    let abit = 1u << (b % 32u);
+    let prev = prune_dirty[dbase + P.d_active_seen + aw];
+    if ((prev & abit) != 0u) { return; }
+    prune_dirty[dbase + P.d_active_seen + aw] = prev | abit;
+    let l = tables[P.t_block_layer + b];
+    let off = tables[P.t_layer_off + l];
+    let hi = tables[P.t_layer_off + l + 1u];
+    let n = prune_dirty[dbase + P.d_layer_len + l];
+    if (off + n < hi) {
+        prune_dirty[dbase + P.d_layer_blocks + off + n] = b;
+        prune_dirty[dbase + P.d_layer_len + l] = n + 1u;
     }
-    for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
-        prune_dirty[dbase + w] = prune_dirty[dbase + w] | prune_dirty[dbase + P.dirty_words + w];
-        prune_dirty[dbase + P.dirty_words + w] = 0u;
+}
+
+fn wf_drain_events(cursor: u32, dbase: u32) -> u32 {
+    let len = prune_dirty[dbase + P.d_dirty_len];
+    var cur = cursor;
+    loop {
+        if (cur >= len) { break; }
+        let pw = prune_dirty[dbase + P.d_dirty_list + cur];
+        cur = cur + 1u;
+        let r0 = tables[P.t_word_readers_offs + pw];
+        let r1 = tables[P.t_word_readers_offs + pw + 1u];
+        for (var r: u32 = r0; r < r1; r = r + 1u) {
+            wf_push_block(tables[P.t_word_readers + r], dbase);
+        }
+    }
+    return cur;
+}
+
+fn wf_run_layer(layer: u32, dbase: u32) -> u32 {
+    let off = tables[P.t_layer_off + layer];
+    let n = prune_dirty[dbase + P.d_layer_len + layer];
+    for (var i: u32 = 0u; i < n; i = i + 1u) {
+        let rc = run_block(prune_dirty[dbase + P.d_layer_blocks + off + i]);
+        if (rc != ST_OK) { return rc; }
     }
     return ST_OK;
 }
@@ -2893,9 +2930,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // but leaves the net plane unchanged, so event side-effects
             // cannot drive the fixed point. Mirrors the refcpu oracle.
             let dbase = lane * P.dirty_stride;
+            // Pre-settle writes (pokes, clocked blocks, NBA commit) already
+            // populated the dirty bitmap + sparse list via mark_dirty. Clear
+            // only the snapshot-touched bitmap so it cannot leak into pass 0.
             for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
-                prune_dirty[dbase + w] = prune_dirty[dbase + w] | prune_dirty[dbase + P.dirty_words + w];
-                prune_dirty[dbase + P.dirty_words + w] = 0u;
                 prune_dirty[dbase + 2u * P.dirty_words + w] = 0u;
             }
             var has_cyc = 0u;
@@ -2909,8 +2947,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             loop {
                 round = round + 1u;
                 if (round > P.max_settle) { break; }
+                for (var w: u32 = 0u; w < P.active_seen_words; w = w + 1u) {
+                    prune_dirty[dbase + P.d_active_seen + w] = 0u;
+                }
+                for (var l: u32 = 0u; l < P.max_comb_layer; l = l + 1u) {
+                    prune_dirty[dbase + P.d_layer_len + l] = 0u;
+                }
+                if (first) {
+                    for (var li: u32 = tables[P.t_layer_off]; li < tables[P.t_layer_off + acyc_end]; li = li + 1u) {
+                        wf_push_block(tables[P.t_layer_blocks + li], dbase);
+                    }
+                }
+                // Runtime-index read blocks are always active in their layer.
+                for (var w: u32 = 0u; w < P.active_seen_words; w = w + 1u) {
+                    var dbits = tables[P.t_dyn_bits + w];
+                    loop {
+                        if (dbits == 0u) { break; }
+                        let b = w * 32u + countTrailingZeros(dbits);
+                        wf_push_block(b, dbase);
+                        dbits = dbits & (dbits - 1u);
+                    }
+                }
+                var cursor = 0u;
                 for (var layer: u32 = 0u; layer < acyc_end; layer = layer + 1u) {
-                    let rc = wf_pass(tables[P.t_layer_off + layer], tables[P.t_layer_off + layer + 1u], dbase, first, false);
+                    cursor = wf_drain_events(cursor, dbase);
+                    let rc = wf_run_layer(layer, dbase);
                     if (rc != ST_OK) {
                         status = rc;
                         fault = fault_pc;
@@ -2927,13 +2988,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     loop {
                         inner = inner + 1u;
                         if (inner > P.max_settle) { break; }
-                        let rc = wf_pass(clo, chi, dbase, false, true);
-                        if (rc != ST_OK) {
-                            status = rc;
-                            fault = fault_pc;
-                            cycles = fault_cycle;
-                            break;
+                        for (var li: u32 = clo; li < chi; li = li + 1u) {
+                            let rc = run_block(tables[P.t_layer_blocks + li]);
+                            if (rc != ST_OK) {
+                                status = rc;
+                                fault = fault_pc;
+                                cycles = fault_cycle;
+                                break;
+                            }
                         }
+                        if (status != ST_OK) { break; }
                         if (snap_net() == 0u) { break; }
                         outer_net = 1u;
                     }
@@ -2944,6 +3008,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     settled = 1u;
                     break;
                 }
+                // Keep the dirty bitmap + sparse word list across rounds: cycle
+                // layer writes can dirty lower-layer signals that must wake
+                // blocks on the next outer round. Replay from cursor 0.
             }
             for (var w: u32 = 0u; w < P.dirty_stride; w = w + 1u) { prune_dirty[dbase + w] = 0u; }
 
