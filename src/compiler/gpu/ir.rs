@@ -22,7 +22,7 @@
 
 /// ABI version. Bumped whenever record layout or opcode meaning changes;
 /// a cached program with a different version must be relowered.
-pub const ABI_VERSION: u32 = 19;
+pub const ABI_VERSION: u32 = 20;
 
 /// Shader instruction record width: two 16-byte-aligned `vec4<u32>` words
 /// (`op, f0..f4` plus 2 padding words) for coalesced 128-bit loads.
@@ -352,6 +352,12 @@ pub enum Op {
     SigStore = 109,
     /// `LoadSig d,sig; BrNz d,t`: `f=[d, sig, t, 0, 0]`.
     LoadSigBrNz = 110,
+    /// `Concat2 d,hi,hw,lo1,lw1; Concat2 d2,dd,lw2,lo2,lw` chain:
+    /// `f=[d, s1, w1, s2, w2, s3, w3]` with
+    /// `reg[d] = (r1&w1) << (w2+w3) | (r2&w2) << w3 | (r3&w3)`.
+    Concat3 = 111,
+    /// `LoadSig d1,sig1; LoadSig d2,sig2`: `f=[d1, sig1, d2, sig2, 0]`.
+    LoadSig2 = 112,
 }
 
 impl Op {
@@ -362,7 +368,7 @@ impl Op {
     /// Decode, or `None` for a word this build does not know. A shader that
     /// sees such a word faults instead of skipping it.
     pub fn from_code(code: u32) -> Option<Op> {
-        if code > Op::LoadSigBrNz.code() {
+        if code > Op::LoadSig2.code() {
             return None;
         }
         // SAFETY-free: the enum is `repr(u32)` with contiguous discriminants
@@ -371,16 +377,17 @@ impl Op {
     }
 }
 
-/// One instruction record. Fields are named `f0..f4` because their meaning is
+/// One instruction record. Fields are named `f0..f6` because their meaning is
 /// per-opcode; see the [`Op`] docs for each variant's operand assignment.
+/// Seven operand words fill the second `vec4<u32>` fetch word exactly.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Insn {
     pub op: u32,
-    pub f: [u32; 5],
+    pub f: [u32; 7],
 }
 
 impl Insn {
-    pub fn new(op: Op, f: [u32; 5]) -> Self {
+    pub fn new(op: Op, f: [u32; 7]) -> Self {
         Self { op: op.code(), f }
     }
 }
@@ -539,13 +546,13 @@ pub struct Program {
 }
 
 impl Program {
-    /// Flatten instructions into shader words (`INSN_WORDS` per record).
+    /// Flatten instructions into shader words (`INSN_WORDS` per record):
+    /// `op` plus the seven operand words (two aligned `vec4<u32>` fetches).
     pub fn insn_words(&self) -> Vec<u32> {
         let mut out = Vec::with_capacity(self.insns.len() * INSN_WORDS);
         for insn in &self.insns {
             out.push(insn.op);
             out.extend_from_slice(&insn.f);
-            out.extend_from_slice(&[0u32; 2]);
         }
         out
     }
@@ -846,8 +853,8 @@ mod tests {
     fn insn_words_are_eight_per_record() {
         let mut program = Program {
             insns: vec![
-                Insn::new(Op::Halt, [0; 5]),
-                Insn::new(Op::Const, [1, 7, 0, 0, 0]),
+                Insn::new(Op::Halt, [0; 7]),
+                Insn::new(Op::Const, [1, 7, 0, 0, 0, 0, 0]),
             ],
             blocks: vec![Block {
                 start: 0,

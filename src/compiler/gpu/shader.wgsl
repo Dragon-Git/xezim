@@ -194,6 +194,8 @@ const OP_CONSTLOADSIG: u32 = 107u;
 const OP_CONSTSTORE: u32 = 108u;
 const OP_SIGSTORE: u32 = 109u;
 const OP_LOADSIGBRNZ: u32 = 110u;
+const OP_CONCAT3: u32 = 111u;
+const OP_LOADSIG2: u32 = 112u;
 const OP_WRANGEFROMW: u32 = 65u;
 const OP_WBITFROMW: u32 = 66u;
 const OP_WFROMN: u32 = 67u;
@@ -1249,6 +1251,8 @@ fn run_block(bi: u32) -> u32 {
         let f2 = i0.w;
         let f3 = i1.x;
         let f4 = i1.y;
+        let f5 = i1.z;
+        let f6 = i1.w;
         var np = p + 1u;
         switch op {
             case OP_HALT: {
@@ -1294,6 +1298,27 @@ fn run_block(bi: u32) -> u32 {
                 if (v != 0u) {
                     np = f2;
                 }
+            }
+            case OP_CONCAT3: {
+                let hi = R[f1] & mask_of(f2);
+                let mid = R[f3] & mask_of(f4);
+                let lo = R[f5] & mask_of(f6);
+                R[f0] = ((hi << (f4 + f6)) | (mid << f6)) | lo;
+                if (four() != 0u) {
+                    let hx = rxget(f1) & mask_of(f2);
+                    let mx = rxget(f3) & mask_of(f4);
+                    let lx = rxget(f5) & mask_of(f6);
+                    let dx = (((hx << (f4 + f6)) | (mx << f6)) | lx) & mask_of(f2 + f4 + f6);
+                    rxset(f0, dx);
+                }
+            }
+            case OP_LOADSIG2: {
+                let off1 = sig_off(f1);
+                R[f0] = S[off1];
+                rxset(f0, sxget(off1));
+                let off2 = sig_off(f3);
+                R[f2] = S[off2];
+                rxset(f2, sxget(off2));
             }
             case OP_CONST: {
                 R[f0] = f1;

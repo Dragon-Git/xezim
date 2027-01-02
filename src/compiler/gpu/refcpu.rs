@@ -635,6 +635,30 @@ impl<'a> Lane<'a> {
                         next = f[2];
                     }
                 }
+                Some(Op::Concat3) => {
+                    let hi = self.regs[f[1] as usize] & mask_of(f[2]);
+                    let mid = self.regs[f[3] as usize] & mask_of(f[4]);
+                    let lo = self.regs[f[5] as usize] & mask_of(f[6]);
+                    self.regs[f[0] as usize] = ((hi << (f[4] + f[6])) | (mid << f[6])) | lo;
+                    if four {
+                        let hx = self.rxz(f[1]) & mask_of(f[2]);
+                        let mx = self.rxz(f[3]) & mask_of(f[4]);
+                        let lx = self.rxz(f[5]) & mask_of(f[6]);
+                        let dx = (((hx << (f[4] + f[6])) | (mx << f[6])) | lx)
+                            & mask_of(f[2] + f[4] + f[6]);
+                        self.set_rxz(f[0], dx);
+                    }
+                }
+                Some(Op::LoadSig2) => {
+                    let idx1 = self.sig_idx(f[1], 0);
+                    self.regs[f[0] as usize] = self.sigs[idx1];
+                    let idx2 = self.sig_idx(f[3], 0);
+                    self.regs[f[2] as usize] = self.sigs[idx2];
+                    if four {
+                        self.set_rxz(f[0], self.sigs_xz[idx1]);
+                        self.set_rxz(f[2], self.sigs_xz[idx2]);
+                    }
+                }
                 Some(Op::Const) => {
                     self.regs[f[0] as usize] = f[1];
                     if four {

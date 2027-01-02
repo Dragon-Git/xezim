@@ -169,6 +169,12 @@ pub(crate) fn block_reads_writes(
                 let sw = width(f[1]);
                 push_range(reads, f[1], 0, sw.saturating_sub(1));
             }
+            Some(Op::LoadSig2) => {
+                let sw1 = width(f[1]);
+                push_range(reads, f[1], 0, sw1.saturating_sub(1));
+                let sw2 = width(f[3]);
+                push_range(reads, f[3], 0, sw2.saturating_sub(1));
+            }
             Some(Op::ConstLoadSig) => {
                 let sw = width(f[3]);
                 push_range(reads, f[3], 0, sw.saturating_sub(1));
@@ -329,6 +335,7 @@ pub(crate) fn block_reads_writes(
             | Some(Op::Finish)
             | Some(Op::WShl)
             | Some(Op::WShr)
+            | Some(Op::Concat3)
             | Some(Op::Const2) => {}
             // Unknown opcode or a future plane-touching op: fail loudly here
             // instead of silently mis-ordering settle blocks.
@@ -749,7 +756,7 @@ mod tests {
         for (kind, body) in blocks {
             let start = insns.len() as u32;
             insns.extend(body);
-            insns.push(Insn::new(Op::Halt, [0; 5]));
+            insns.push(Insn::new(Op::Halt, [0; 7]));
             desc.push(Block {
                 start,
                 len: (insns.len() as u32) - start,
@@ -795,10 +802,10 @@ mod tests {
     }
 
     fn load(dst: u32, sig: u32) -> Insn {
-        Insn::new(Op::LoadSig, [dst, sig, 0, 0, 0])
+        Insn::new(Op::LoadSig, [dst, sig, 0, 0, 0, 0, 0])
     }
     fn store(sig: u32, src: u32) -> Insn {
-        Insn::new(Op::Store, [sig, src, u32::MAX, 0, 0])
+        Insn::new(Op::Store, [sig, src, u32::MAX, 0, 0, 0, 0])
     }
 
     #[test]

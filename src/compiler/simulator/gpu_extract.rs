@@ -229,9 +229,9 @@ fn block_is_host_file_diagnostic(
 
 fn bit_extract_insn(bit: &BitRef, dst_reg: u32) -> Insn {
     if bit.bit < 32 {
-        Insn::new(Op::SigBit, [dst_reg, bit.sig_id, bit.bit, 0, 0])
+        Insn::new(Op::SigBit, [dst_reg, bit.sig_id, bit.bit, 0, 0, 0, 0])
     } else {
-        Insn::new(Op::SigBitWide, [dst_reg, bit.sig_id, bit.bit, 0, 0])
+        Insn::new(Op::SigBitWide, [dst_reg, bit.sig_id, bit.bit, 0, 0, 0, 0])
     }
 }
 
@@ -241,14 +241,14 @@ fn bit_store_insn(dst: &BitRef, src_reg: u32) -> Insn {
         // word; a whole-word Store would clear neighboring bits.
         Insn::new(
             Op::RangeStore,
-            [dst.sig_id, dst.bit, dst.bit, src_reg, 1],
+            [dst.sig_id, dst.bit, dst.bit, src_reg, 1, 0, 0],
         )
     } else {
         // RangeStoreW takes the inclusive [hi, lo] window and a one-bit mask;
         // the narrow source register is spliced without touching other words.
         Insn::new(
             Op::RangeStoreW,
-            [dst.sig_id, dst.bit, dst.bit, src_reg, 1],
+            [dst.sig_id, dst.bit, dst.bit, src_reg, 1, 0, 0],
         )
     }
 }
@@ -273,7 +273,7 @@ fn fused_gate_pending(
             add_read(src)?;
             insns.push(bit_extract_insn(src, 0));
             if *invert {
-                insns.push(Insn::new(Op::Not, [0, 0, 1, 0, 0]));
+                insns.push(Insn::new(Op::Not, [0, 0, 1, 0, 0, 0, 0]));
             }
             insns.push(bit_store_insn(dst, 0));
             1
@@ -295,9 +295,9 @@ fn fused_gate_pending(
                 GateBin::Or => Op::Or,
                 GateBin::Xor => Op::Xor,
             };
-            insns.push(Insn::new(opcode, [0, 0, 1, 0, 0]));
+            insns.push(Insn::new(opcode, [0, 0, 1, 0, 0, 0, 0]));
             if *invert {
-                insns.push(Insn::new(Op::Not, [0, 0, 1, 0, 0]));
+                insns.push(Insn::new(Op::Not, [0, 0, 1, 0, 0, 0, 0]));
             }
             insns.push(bit_store_insn(dst, 0));
             2
@@ -311,7 +311,7 @@ fn fused_gate_pending(
             insns.push(bit_extract_insn(t, 1));
             insns.push(bit_extract_insn(e, 2));
             // Sel fields are [d, selector, true, false, mask].
-            insns.push(Insn::new(Op::Sel, [3, 0, 1, 2, 1]));
+            insns.push(Insn::new(Op::Sel, [3, 0, 1, 2, 1, 0, 0]));
             insns.push(bit_store_insn(dst, 3));
             4
         }
@@ -361,21 +361,21 @@ fn fanout_pending(
     let reg_words;
     if width <= 32 {
         let mask = if width == 32 { u32::MAX } else { (1u32 << width) - 1 };
-        insns.push(Insn::new(Op::LoadSig, [0, src_id, 0, 0, 0]));
+        insns.push(Insn::new(Op::LoadSig, [0, src_id, 0, 0, 0, 0, 0]));
         for &dst in dst_ids {
             if widths.get(dst).copied() != Some(width) {
                 return Err(format!("fanout destination {dst} width differs from source"));
             }
-            insns.push(Insn::new(Op::Store, [dst as u32, 0, mask, 0, 0]));
+            insns.push(Insn::new(Op::Store, [dst as u32, 0, mask, 0, 0, 0, 0]));
         }
         reg_words = 0;
     } else {
-        insns.push(Insn::new(Op::WLoadSig, [0, src_id, 0, 0, 0]));
+        insns.push(Insn::new(Op::WLoadSig, [0, src_id, 0, 0, 0, 0, 0]));
         for &dst in dst_ids {
             if widths.get(dst).copied() != Some(width) {
                 return Err(format!("fanout destination {dst} width differs from source"));
             }
-            insns.push(Insn::new(Op::WStore, [dst as u32, 0, 0, 0, 0]));
+            insns.push(Insn::new(Op::WStore, [dst as u32, 0, 0, 0, 0, 0, 0]));
         }
         reg_words = words_for(width);
     }
@@ -418,9 +418,9 @@ fn fused_and_fanout_pending(
         check_bit_ref(widths, &br.other, "fanout gate input")?;
         reads.push(br.other.sig_id);
         insns.push(bit_extract_insn(&br.other, 1));
-        insns.push(Insn::new(Op::And, [2, 0, 1, 0, 0]));
+        insns.push(Insn::new(Op::And, [2, 0, 1, 0, 0, 0, 0]));
         if invert {
-            insns.push(Insn::new(Op::Not, [2, 2, 1, 0, 0]));
+            insns.push(Insn::new(Op::Not, [2, 2, 1, 0, 0, 0, 0]));
         }
         insns.push(bit_store_insn(&br.dst, 2));
     }
@@ -489,15 +489,15 @@ fn bulk_array_copy_pending(
         let mask = if width == 32 { u32::MAX } else { (1u32 << width) - 1 };
         for &(dst, src, _) in &pairs {
             reads.push(src);
-            insns.push(Insn::new(Op::LoadSig, [0, src, 0, 0, 0]));
-            insns.push(Insn::new(Op::Store, [dst, 0, mask, 0, 0]));
+            insns.push(Insn::new(Op::LoadSig, [0, src, 0, 0, 0, 0, 0]));
+            insns.push(Insn::new(Op::Store, [dst, 0, mask, 0, 0, 0, 0]));
         }
         reg_words = 0;
     } else {
         for &(dst, src, _) in &pairs {
             reads.push(src);
-            insns.push(Insn::new(Op::WLoadSig, [0, src, 0, 0, 0]));
-            insns.push(Insn::new(Op::WStore, [dst, 0, 0, 0, 0]));
+            insns.push(Insn::new(Op::WLoadSig, [0, src, 0, 0, 0, 0, 0]));
+            insns.push(Insn::new(Op::WStore, [dst, 0, 0, 0, 0, 0, 0]));
         }
         reg_words = words_for(width);
     }
@@ -565,8 +565,8 @@ fn const_zero_write_pending(dst: u32, width: u32, label: String) -> Result<Pendi
     let reg_words;
     if width <= 32 {
         let mask = if width == 32 { u32::MAX } else { (1u32 << width) - 1 };
-        insns.push(Insn::new(Op::Const, [0, 0, 0, 0, 0]));
-        insns.push(Insn::new(Op::Store, [dst, 0, mask, 0, 0]));
+        insns.push(Insn::new(Op::Const, [0, 0, 0, 0, 0, 0, 0]));
+        insns.push(Insn::new(Op::Store, [dst, 0, mask, 0, 0, 0, 0]));
         reg_words = 0;
     } else {
         let u64_words = width.div_ceil(64);
@@ -574,8 +574,8 @@ fn const_zero_write_pending(dst: u32, width: u32, label: String) -> Result<Pendi
             const_words.push(0u32);
             const_words.push(0u32);
         }
-        insns.push(Insn::new(Op::WConst, [0, 0, u64_words * 2, 0, 0]));
-        insns.push(Insn::new(Op::WStore, [dst, 0, 0, 0, 0]));
+        insns.push(Insn::new(Op::WConst, [0, 0, u64_words * 2, 0, 0, 0, 0]));
+        insns.push(Insn::new(Op::WStore, [dst, 0, 0, 0, 0, 0, 0]));
         reg_words = words_for(width);
     }
     Ok(Pending {
@@ -918,16 +918,16 @@ impl Simulator {
                     let (insns, reg_words) = if wide {
                         (
                             vec![
-                                Insn::new(Op::WLoadSig, [0, *src_id as u32, 0, 0, 0]),
-                                Insn::new(Op::WStore, [*dst_id as u32, 0, 0, 0, 0]),
+                                Insn::new(Op::WLoadSig, [0, *src_id as u32, 0, 0, 0, 0, 0]),
+                                Insn::new(Op::WStore, [*dst_id as u32, 0, 0, 0, 0, 0, 0]),
                             ],
                             words_for(*width),
                         )
                     } else {
                         (
                             vec![
-                                Insn::new(Op::LoadSig, [0, *src_id as u32, 0, 0, 0]),
-                                Insn::new(Op::Store, [*dst_id as u32, 0, mask, 0, 0]),
+                                Insn::new(Op::LoadSig, [0, *src_id as u32, 0, 0, 0, 0, 0]),
+                                Insn::new(Op::Store, [*dst_id as u32, 0, mask, 0, 0, 0, 0]),
                             ],
                             0,
                         )
@@ -965,18 +965,18 @@ impl Simulator {
                     let (insns, reg_words) = if wide {
                         (
                             vec![
-                                Insn::new(Op::WLoadSig, [0, *src_id as u32, 0, 0, 0]),
-                                Insn::new(Op::WStore, [*dst_id as u32, 0, 0, 0, 0]),
-                                Insn::new(Op::Halt, [0; 5]),
+                                Insn::new(Op::WLoadSig, [0, *src_id as u32, 0, 0, 0, 0, 0]),
+                                Insn::new(Op::WStore, [*dst_id as u32, 0, 0, 0, 0, 0, 0]),
+                                Insn::new(Op::Halt, [0; 7]),
                             ],
                             words_for(width),
                         )
                     } else {
                         (
                             vec![
-                                Insn::new(Op::LoadSig, [0, *src_id as u32, 0, 0, 0]),
-                                Insn::new(Op::Store, [*dst_id as u32, 0, mask, 0, 0]),
-                                Insn::new(Op::Halt, [0; 5]),
+                                Insn::new(Op::LoadSig, [0, *src_id as u32, 0, 0, 0, 0, 0]),
+                                Insn::new(Op::Store, [*dst_id as u32, 0, mask, 0, 0, 0, 0]),
+                                Insn::new(Op::Halt, [0; 7]),
                             ],
                             0,
                         )
@@ -1342,7 +1342,7 @@ impl Simulator {
                 }
             }
             if !matches!(body.last(), Some(i) if i.op == Op::Halt.code()) {
-                body.push(Insn::new(Op::Halt, [0; 5]));
+                body.push(Insn::new(Op::Halt, [0; 7]));
             }
             let len = body.len() as u32;
             insns.extend(body);

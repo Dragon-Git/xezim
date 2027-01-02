@@ -1018,6 +1018,54 @@ the shader specialization, its 1.10× gain isolates the peephole contribution;
 the remaining ~1.04× is the two-state shader specialization. Cumulative gain
 since wavefront enablement: 15.60 -> 3.93 ms/cycle (3.97×).
 
+### 2.4.14 CPU-backend-inspired IR passes (ABI 19 -> 20)
+
+Borrowing three techniques from the CPU backend — the two-state Cranelift
+JIT's straight-line `known` value map (`ts_jit.rs`), the bytecode peephole's
+liveness-driven fusion, and its width/2-state proof discipline — this round
+extends the GPU peephole with three more compile-time passes (ABI 19 -> 20):
+
+* **Value tracking** (the JIT's `known` map): within each straight-line
+  region (cleared at every jump-target entry), track which register holds
+  each signal word and which register holds a `Range` slice of another.
+  A redundant `LoadSig` becomes a register rename (single use), a register
+  copy, or a deletion; `LoadSig` feeding exactly one `Range`/`Bit` becomes a
+  direct `SigRange`/`SigBit` signal read; chained `Range` extractions merge
+  into one. This removes dependent signal-plane reads from execute chains.
+* **Concat chains**: runs of `Concat2` fuse into `Concat3` records
+  (`f=[d, s1, w1, s2, w2, s3, w3]`), roughly halving the fetch/dispatch cost
+  of wide bit concatenation (Ibex chains up to 31 links).
+* **`LoadSig2`** fuses two adjacent loads into one record.
+
+To carry `Concat3` operands the record widened from five to seven operand
+words (`op + f[0..7]`, exactly two aligned `vec4<u32>` fetches — the previous
+layout wasted three pad words). `insn_stats`, a new static-analysis example,
+quantified the opportunities on the Ibex IR first: Concat2→Concat2 7.5% of
+adjacent pairs, 10% of `LoadSig`s redundant, `Range` chains ~5%.
+
+**Latent bug found and fixed**: `pc_field` had no entry for
+`Op::LoadSigBrNz`, so the fused pair's block-local target was never PC-
+remapped. The bug was latent since ABI 19 (benign whenever no earlier fusion
+shrank positions before a `LoadSigBrNz` target); the new `LoadSig2` fusion
+at an earlier position exposed it as a wrong branch in the `minirisc`
+differential test. Both executors agreed on the mis-mapped stream, which is
+what pinned the bug to the shared encoding rather than to one kernel.
+`pc_field` now covers `LoadSigBrNz` and the suite gained a fused-vs-unfused
+final-state agreement test.
+
+**Results** (release, 20000 cycles, Memory placement, same command as
+§2.4.13): Ibex instructions 15116 -> **14454** (-4.4%). GPU single lane
+79.785 / 79.749 / 79.752 s = **3.988 ms/cycle**; 8 lanes × 1000 cycles
+4.145 s; 64 lanes × 1000 cycles 4.665 s; refcpu 0.561 ms/cycle (11.213 s).
+All runs `status=0` at `stop_cycle=20000`. The GPU delta vs §2.4.13
+(3.926 -> 3.988) is measurement noise: a same-binary, same-load A/B over
+5000 cycles toggling each pass (all-on / no-value / no-concat / no-LoadSig2)
+keeps every variant within 0.8% (3.995 / 3.989 / 4.003 / 4.019 ms/cycle),
+with all-on fastest, while refcpu gains 2-3% from the shorter stream
+(581 vs 594-599 µs/cycle). The passes are kept for the instruction-count and
+refcpu/chain-depth wins; 109/109 differential (including the new LoadSig2
+agreement test) and 295/295 lib unit tests pass.
+
 
 ## 3. Correctness evidence
 

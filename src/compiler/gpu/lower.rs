@@ -134,12 +134,12 @@ struct Lowerer<'a> {
 }
 
 impl<'a> Lowerer<'a> {
-    fn emit(&mut self, op: Op, f: [u32; 5]) {
+    fn emit(&mut self, op: Op, f: [u32; 7]) {
         self.out.push(Insn::new(op, f));
     }
 
     /// Emit a branch whose target is still a primitive index.
-    fn branch(&mut self, op: Op, f: [u32; 5], field: u8, target: u32) {
+    fn branch(&mut self, op: Op, f: [u32; 7], field: u8, target: u32) {
         let idx = self.out.len() as u32;
         self.out.push(Insn::new(op, f));
         self.fixups.push((idx, field, target));
@@ -153,7 +153,7 @@ impl<'a> Lowerer<'a> {
 
     /// `dst = imm`, reusing a scratch register.
     fn const_into(&mut self, dst: u32, v: u32) {
-        self.emit(Op::Const, [dst, v, 0, 0, 0]);
+        self.emit(Op::Const, [dst, v, 0, 0, 0, 0, 0]);
     }
 
     /// Record a wide value width; reject anything above the backend limit.
@@ -187,7 +187,7 @@ impl<'a> Lowerer<'a> {
             ));
         }
         if w <= 32 {
-            self.emit(Op::WFromN, [r as u32, 0, 0, 0, 0]);
+            self.emit(Op::WFromN, [r as u32, 0, 0, 0, 0, 0, 0]);
         } else if w > 64 {
             return Err(Reject::Wide(w));
         }
@@ -202,7 +202,7 @@ impl<'a> Lowerer<'a> {
             return Err(Reject::Wide(w));
         }
         // f2=w selects sign extension rather than WFromN's zero extension.
-        self.emit(Op::WFromN, [r as u32, w, 0, 0, 0]);
+        self.emit(Op::WFromN, [r as u32, w, 0, 0, 0, 0, 0]);
         self.track_wide(64)?;
         Ok(())
     }
@@ -232,9 +232,9 @@ impl<'a> Lowerer<'a> {
             self.ensure_wide64(s)?;
             let tmp = self.tmp();
             self.emit_w_const_u64(tmp, k)?;
-            self.emit(Op::WCmp64, [d, s as u32, tmp, 0, u32::MAX]);
+            self.emit(Op::WCmp64, [d, s as u32, tmp, 0, u32::MAX, 0, 0]);
         } else {
-            self.emit(Op::EqC, [d, s as u32, n32(k)?, 0, 0]);
+            self.emit(Op::EqC, [d, s as u32, n32(k)?, 0, 0, 0, 0]);
         }
         Ok(())
     }
@@ -292,7 +292,7 @@ impl<'a> Lowerer<'a> {
         } else {
             u32::MAX
         };
-        self.emit(Op::WCmp64, [d as u32, a as u32, b as u32, kind, flags]);
+        self.emit(Op::WCmp64, [d as u32, a as u32, b as u32, kind, flags, 0, 0]);
         Ok(())
     }
 
@@ -305,7 +305,7 @@ impl<'a> Lowerer<'a> {
             }
             self.emit(
                 Op::WConcatPart,
-                [d, *r as u32, *w, u32::from(wide), u32::from(idx == 0)],
+                [d, *r as u32, *w, u32::from(wide), u32::from(idx == 0), 0, 0],
             );
         }
         Ok(())
@@ -316,7 +316,7 @@ impl<'a> Lowerer<'a> {
         self.const_words.push(v as u32);
         self.const_words.push((v >> 32) as u32);
         self.track_wide(64)?;
-        self.emit(Op::WConst, [d as u32, offset, 2, 0, 0]);
+        self.emit(Op::WConst, [d as u32, offset, 2, 0, 0, 0, 0]);
         Ok(())
     }
 }
@@ -354,7 +354,7 @@ pub fn lower_block(block: &crate::compiler::bytecode::TwoStateBlock) -> Result<A
     // "branch past the end" a real instruction to land on.
     lw.map[block.insns.len()] = lw.out.len() as u32;
     if !matches!(lw.out.last(), Some(i) if i.op == Op::Halt.code()) {
-        lw.emit(Op::Halt, [0; 5]);
+        lw.emit(Op::Halt, [0; 7]);
     }
     let fixups = std::mem::take(&mut lw.fixups);
     for (idx, field, target) in fixups {
@@ -408,7 +408,7 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             if (33..=64).contains(&w) || *v > u32::MAX as u64 {
                 lw.emit_w_const_u64(*d as u32, *v)?;
             } else {
-                lw.emit(Op::Const, [*d as u32, n32(*v)?, 0, 0, 0]);
+                lw.emit(Op::Const, [*d as u32, n32(*v)?, 0, 0, 0, 0, 0]);
             }
         }
         T::AddC { d, s, k, mask } => {
@@ -417,31 +417,31 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                 lw.ensure_wide64(*s)?;
                 let t = lw.tmp();
                 lw.emit_w_const_u64(t, *k)?;
-                lw.emit(Op::WAdd64, [*d as u32, *s as u32, t, w.max(64), 0]);
+                lw.emit(Op::WAdd64, [*d as u32, *s as u32, t, w.max(64), 0, 0, 0]);
             } else {
                 let t = lw.tmp();
                 lw.const_into(t, n32(*k)?);
-                lw.emit(Op::Add, [*d as u32, *s as u32, t, n32(*mask)?, 0]);
+                lw.emit(Op::Add, [*d as u32, *s as u32, t, n32(*mask)?, 0, 0, 0]);
             }
         }
         T::LoadSig { d, sig } => {
             if lw.is_wide64(*d) {
                 lw.track_wide(64)?;
-                lw.emit(Op::WLoadSig, [*d as u32, *sig, 0, 0, 0]);
+                lw.emit(Op::WLoadSig, [*d as u32, *sig, 0, 0, 0, 0, 0]);
             } else {
-                lw.emit(Op::LoadSig, [*d as u32, *sig, 0, 0, 0]);
+                lw.emit(Op::LoadSig, [*d as u32, *sig, 0, 0, 0, 0, 0]);
             }
         }
-        T::SigBit { d, sig, bit } => lw.emit(Op::SigBit, [*d as u32, *sig, *bit as u32, 0, 0]),
+        T::SigBit { d, sig, bit } => lw.emit(Op::SigBit, [*d as u32, *sig, *bit as u32, 0, 0, 0, 0]),
         T::SigRange { d, sig, lo, mask } => {
             if let Some(w) = lw.wide_slice_width(*d, *mask, None)? {
                 lw.track_wide(w)?;
-                lw.emit(Op::WSigRange, [*d as u32, *sig, *lo as u32, w, 0]);
+                lw.emit(Op::WSigRange, [*d as u32, *sig, *lo as u32, w, 0, 0, 0]);
             } else {
-                lw.emit(Op::SigRange, [*d as u32, *sig, *lo as u32, n32(*mask)?, 0])
+                lw.emit(Op::SigRange, [*d as u32, *sig, *lo as u32, n32(*mask)?, 0, 0, 0])
             }
         }
-        T::SigBitW { d, sig, bit } => lw.emit(Op::SigBitWide, [*d as u32, *sig, *bit as u32, 0, 0]),
+        T::SigBitW { d, sig, bit } => lw.emit(Op::SigBitWide, [*d as u32, *sig, *bit as u32, 0, 0, 0, 0]),
         T::SigRangeW {
             d,
             sig,
@@ -451,19 +451,19 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
         } => {
             if let Some(out_w) = lw.wide_slice_width(*d, *mask, Some(*w as u32))? {
                 lw.track_wide(out_w)?;
-                lw.emit(Op::WSigRange, [*d as u32, *sig, *lo as u32, out_w, 0]);
+                lw.emit(Op::WSigRange, [*d as u32, *sig, *lo as u32, out_w, 0, 0, 0]);
             } else {
                 lw.emit(
                     Op::SigRangeWide,
-                    [*d as u32, *sig, *lo as u32, n32(*mask)?, *w as u32],
+                    [*d as u32, *sig, *lo as u32, n32(*mask)?, *w as u32, 0, 0],
                 )
             }
         }
         T::Bit { d, s, bit } => {
             if lw.is_wide64(*s) {
-                lw.emit(Op::WBitFromW, [*d as u32, *s as u32, *bit as u32, 0, 0]);
+                lw.emit(Op::WBitFromW, [*d as u32, *s as u32, *bit as u32, 0, 0, 0, 0]);
             } else {
-                lw.emit(Op::Bit, [*d as u32, *s as u32, *bit as u32, 0, 0]);
+                lw.emit(Op::Bit, [*d as u32, *s as u32, *bit as u32, 0, 0, 0, 0]);
             }
         }
         T::Range { d, s, lo, mask } => {
@@ -472,34 +472,34 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                     lw.ensure_wide64(*s)?;
                 }
                 lw.track_wide(w)?;
-                lw.emit(Op::WRange, [*d as u32, *s as u32, *lo as u32, w, 0]);
+                lw.emit(Op::WRange, [*d as u32, *s as u32, *lo as u32, w, 0, 0, 0]);
             } else if lw.is_wide64(*s) {
                 lw.emit(
                     Op::WRangeFromW,
-                    [*d as u32, *s as u32, *lo as u32, n32(*mask)?, 0],
+                    [*d as u32, *s as u32, *lo as u32, n32(*mask)?, 0, 0, 0],
                 );
             } else {
                 lw.emit(
                     Op::Range,
-                    [*d as u32, *s as u32, *lo as u32, n32(*mask)?, 0],
+                    [*d as u32, *s as u32, *lo as u32, n32(*mask)?, 0, 0, 0],
                 );
             }
         }
-        T::BitDyn { d, s, i, w } => lw.emit(Op::BitDyn, [*d as u32, *s as u32, *i as u32, *w, 0]),
+        T::BitDyn { d, s, i, w } => lw.emit(Op::BitDyn, [*d as u32, *s as u32, *i as u32, *w, 0, 0, 0]),
         T::RangeSelW {
             d, s, i, w, down, ..
         } => lw.emit(
             Op::RangeSelW,
-            [*d as u32, *s as u32, *i as u32, *w, *down as u32],
+            [*d as u32, *s as u32, *i as u32, *w, *down as u32, 0, 0],
         ),
         T::Xor { d, a, b } => {
             if lw.is_wide64(*d) || lw.is_wide64(*a) || lw.is_wide64(*b) {
                 lw.ensure_wide64(*a)?;
                 lw.ensure_wide64(*b)?;
                 lw.track_wide(64)?;
-                lw.emit(Op::WXor, [*d as u32, *a as u32, *b as u32, 0, 0]);
+                lw.emit(Op::WXor, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
             } else {
-                lw.emit(Op::Xor, [*d as u32, *a as u32, *b as u32, 0, 0]);
+                lw.emit(Op::Xor, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
             }
         }
         T::And { d, a, b } => {
@@ -507,9 +507,9 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                 lw.ensure_wide64(*a)?;
                 lw.ensure_wide64(*b)?;
                 lw.track_wide(64)?;
-                lw.emit(Op::WAnd, [*d as u32, *a as u32, *b as u32, 0, 0]);
+                lw.emit(Op::WAnd, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
             } else {
-                lw.emit(Op::And, [*d as u32, *a as u32, *b as u32, 0, 0]);
+                lw.emit(Op::And, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
             }
         }
         T::Or { d, a, b } => {
@@ -517,9 +517,9 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                 lw.ensure_wide64(*a)?;
                 lw.ensure_wide64(*b)?;
                 lw.track_wide(64)?;
-                lw.emit(Op::WOr, [*d as u32, *a as u32, *b as u32, 0, 0]);
+                lw.emit(Op::WOr, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
             } else {
-                lw.emit(Op::Or, [*d as u32, *a as u32, *b as u32, 0, 0]);
+                lw.emit(Op::Or, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
             }
         }
         T::Not { d, s, mask } => {
@@ -528,9 +528,9 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                     .reg_width(*d)
                     .max(if *mask > u32::MAX as u64 { 64 } else { 0 });
                 lw.ensure_wide64(*s)?;
-                lw.emit(Op::WNot, [*d as u32, *s as u32, w, 0, 0]);
+                lw.emit(Op::WNot, [*d as u32, *s as u32, w, 0, 0, 0, 0]);
             } else {
-                lw.emit(Op::Not, [*d as u32, *s as u32, n32(*mask)?, 0, 0]);
+                lw.emit(Op::Not, [*d as u32, *s as u32, n32(*mask)?, 0, 0, 0, 0]);
             }
         }
         T::XorC { d, s, k } => {
@@ -541,10 +541,10 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                 lw.ensure_wide64(*s)?;
                 let tmp = lw.tmp();
                 lw.emit_w_const_u64(tmp, *k)?;
-                lw.emit(Op::WXor, [*d as u32, *s as u32, tmp, 0, 0]);
-                lw.emit(Op::WMask, [*d as u32, 0, w, 0, 0]);
+                lw.emit(Op::WXor, [*d as u32, *s as u32, tmp, 0, 0, 0, 0]);
+                lw.emit(Op::WMask, [*d as u32, 0, w, 0, 0, 0, 0]);
             } else {
-                lw.emit(Op::XorC, [*d as u32, *s as u32, n32(*k)?, 0, 0]);
+                lw.emit(Op::XorC, [*d as u32, *s as u32, n32(*k)?, 0, 0, 0, 0]);
             }
         }
         T::EqC { d, s, k } => lw.emit_eq_const(*d as u32, *s, *k)?,
@@ -552,8 +552,8 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             // `casez`/`casex` compare: an X-free selector makes the masked
             // equality exact, which is precisely the admission the two-state
             // lowering already proved.
-            lw.emit(Op::Range, [*d as u32, *s as u32, 0, n32(*mask)?, 0]);
-            lw.emit(Op::EqC, [*d as u32, *d as u32, n32(*v)?, 0, 0]);
+            lw.emit(Op::Range, [*d as u32, *s as u32, 0, n32(*mask)?, 0, 0, 0]);
+            lw.emit(Op::EqC, [*d as u32, *d as u32, n32(*v)?, 0, 0, 0, 0]);
         }
         T::Add { d, a, b, mask } => {
             if let Some(w) = lw.scalar64_width(*d, *mask) {
@@ -562,9 +562,9 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                 }
                 lw.ensure_wide64(*a)?;
                 lw.ensure_wide64(*b)?;
-                lw.emit(Op::WAdd64, [*d as u32, *a as u32, *b as u32, w, 0]);
+                lw.emit(Op::WAdd64, [*d as u32, *a as u32, *b as u32, w, 0, 0, 0]);
             } else {
-                lw.emit(Op::Add, [*d as u32, *a as u32, *b as u32, n32(*mask)?, 0])
+                lw.emit(Op::Add, [*d as u32, *a as u32, *b as u32, n32(*mask)?, 0, 0, 0])
             }
         }
         T::Sub { d, a, b, mask } => {
@@ -574,9 +574,9 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                 }
                 lw.ensure_wide64(*a)?;
                 lw.ensure_wide64(*b)?;
-                lw.emit(Op::WSub64, [*d as u32, *a as u32, *b as u32, w, 0]);
+                lw.emit(Op::WSub64, [*d as u32, *a as u32, *b as u32, w, 0, 0, 0]);
             } else {
-                lw.emit(Op::Sub, [*d as u32, *a as u32, *b as u32, n32(*mask)?, 0])
+                lw.emit(Op::Sub, [*d as u32, *a as u32, *b as u32, n32(*mask)?, 0, 0, 0])
             }
         }
         T::Mul { d, a, b, mask } => {
@@ -587,16 +587,16 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                 lw.ensure_wide64(*a)?;
                 lw.ensure_wide64(*b)?;
                 lw.track_wide(w)?;
-                lw.emit(Op::WMul64, [*d as u32, *a as u32, *b as u32, w, 0]);
+                lw.emit(Op::WMul64, [*d as u32, *a as u32, *b as u32, w, 0, 0, 0]);
             } else {
-                lw.emit(Op::Mul, [*d as u32, *a as u32, *b as u32, n32(*mask)?, 0])
+                lw.emit(Op::Mul, [*d as u32, *a as u32, *b as u32, n32(*mask)?, 0, 0, 0])
             }
         }
         T::Mod { d, a, b, mask } => {
-            lw.emit(Op::Mod, [*d as u32, *a as u32, *b as u32, n32(*mask)?, 0])
+            lw.emit(Op::Mod, [*d as u32, *a as u32, *b as u32, n32(*mask)?, 0, 0, 0])
         }
         T::Div { d, a, b, mask } => {
-            lw.emit(Op::Div, [*d as u32, *a as u32, *b as u32, n32(*mask)?, 0])
+            lw.emit(Op::Div, [*d as u32, *a as u32, *b as u32, n32(*mask)?, 0, 0, 0])
         }
         T::DivS {
             d,
@@ -618,7 +618,7 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             let control = (*rem as u32) | (sa32 << 1) | (sb32 << 10);
             lw.emit(
                 Op::DivS,
-                [*d as u32, *a as u32, *b as u32, control, n32(*mask)?],
+                [*d as u32, *a as u32, *b as u32, control, n32(*mask)?, 0, 0],
             );
         }
         T::Negate { d, s, mask } => {
@@ -627,9 +627,9 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                     return Err(Reject::Wide(w));
                 }
                 lw.ensure_wide64(*s)?;
-                lw.emit(Op::WNeg64, [*d as u32, *s as u32, w, 0, 0]);
+                lw.emit(Op::WNeg64, [*d as u32, *s as u32, w, 0, 0, 0, 0]);
             } else {
-                lw.emit(Op::Negate, [*d as u32, *s as u32, n32(*mask)?, 0, 0]);
+                lw.emit(Op::Negate, [*d as u32, *s as u32, n32(*mask)?, 0, 0, 0, 0]);
             }
         }
         T::Mask { d, mask } => {
@@ -640,56 +640,56 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                     64 - mask.leading_zeros()
                 };
                 lw.track_wide(w)?;
-                lw.emit(Op::WMask, [*d as u32, 0, w, 0, 0]);
+                lw.emit(Op::WMask, [*d as u32, 0, w, 0, 0, 0, 0]);
             } else {
-                lw.emit(Op::Mask, [*d as u32, n32(*mask)?, 0, 0, 0]);
+                lw.emit(Op::Mask, [*d as u32, n32(*mask)?, 0, 0, 0, 0, 0]);
             }
         }
         T::Shl { d, a, b, w, mask } => {
-            lw.emit(Op::Shl, [*d as u32, *a as u32, *b as u32, *w, n32(*mask)?])
+            lw.emit(Op::Shl, [*d as u32, *a as u32, *b as u32, *w, n32(*mask)?, 0, 0])
         }
-        T::Shr { d, a, b, w } => lw.emit(Op::Shr, [*d as u32, *a as u32, *b as u32, *w, 0]),
-        T::AShr { d, s, amt, w } => lw.emit(Op::AShr, [*d as u32, *s as u32, *amt as u32, *w, 0]),
+        T::Shr { d, a, b, w } => lw.emit(Op::Shr, [*d as u32, *a as u32, *b as u32, *w, 0, 0, 0]),
+        T::AShr { d, s, amt, w } => lw.emit(Op::AShr, [*d as u32, *s as u32, *amt as u32, *w, 0, 0, 0]),
         T::Eq { d, a, b } => {
             if lw.is_wide64(*a) || lw.is_wide64(*b) {
                 lw.emit_wcmp64(*d, *a, *b, 0, false, 0, 0)?;
             } else {
-                lw.emit(Op::Eq, [*d as u32, *a as u32, *b as u32, 0, 0]);
+                lw.emit(Op::Eq, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
             }
         }
         T::Neq { d, a, b } => {
             if lw.is_wide64(*a) || lw.is_wide64(*b) {
                 lw.emit_wcmp64(*d, *a, *b, 1, false, 0, 0)?;
             } else {
-                lw.emit(Op::Neq, [*d as u32, *a as u32, *b as u32, 0, 0]);
+                lw.emit(Op::Neq, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
             }
         }
         T::Lt { d, a, b } => {
             if lw.is_wide64(*a) || lw.is_wide64(*b) {
                 lw.emit_wcmp64(*d, *a, *b, 2, false, 0, 0)?;
             } else {
-                lw.emit(Op::Lt, [*d as u32, *a as u32, *b as u32, 0, 0]);
+                lw.emit(Op::Lt, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
             }
         }
         T::Leq { d, a, b } => {
             if lw.is_wide64(*a) || lw.is_wide64(*b) {
                 lw.emit_wcmp64(*d, *a, *b, 3, false, 0, 0)?;
             } else {
-                lw.emit(Op::Leq, [*d as u32, *a as u32, *b as u32, 0, 0]);
+                lw.emit(Op::Leq, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
             }
         }
         T::Gt { d, a, b } => {
             if lw.is_wide64(*a) || lw.is_wide64(*b) {
                 lw.emit_wcmp64(*d, *a, *b, 4, false, 0, 0)?;
             } else {
-                lw.emit(Op::Gt, [*d as u32, *a as u32, *b as u32, 0, 0]);
+                lw.emit(Op::Gt, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
             }
         }
         T::Geq { d, a, b } => {
             if lw.is_wide64(*a) || lw.is_wide64(*b) {
                 lw.emit_wcmp64(*d, *a, *b, 5, false, 0, 0)?;
             } else {
-                lw.emit(Op::Geq, [*d as u32, *a as u32, *b as u32, 0, 0]);
+                lw.emit(Op::Geq, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
             }
         }
         T::CmpS {
@@ -728,7 +728,8 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                         *b as u32,
                         *kind as u32,
                         sa32 | (sb32 << 8),
-                    ],
+                        0,
+                        0,],
                 );
             }
         }
@@ -737,20 +738,20 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                 lw.ensure_wide64(*a)?;
                 lw.ensure_wide64(*b)?;
                 lw.track_wide(64)?;
-                lw.emit(Op::WSel, [*d as u32, *c as u32, *a as u32, *b as u32, 0]);
+                lw.emit(Op::WSel, [*d as u32, *c as u32, *a as u32, *b as u32, 0, 0, 0]);
             } else {
                 lw.emit(
                     Op::Sel,
-                    [*d as u32, *c as u32, *a as u32, *b as u32, n32(*m)?],
+                    [*d as u32, *c as u32, *a as u32, *b as u32, n32(*m)?, 0, 0],
                 );
             }
         }
-        T::LogNot { d, s } => lw.emit(Op::LogNot, [*d as u32, *s as u32, 0, 0, 0]),
-        T::LogAnd { d, a, b } => lw.emit(Op::LogAnd, [*d as u32, *a as u32, *b as u32, 0, 0]),
-        T::LogOr { d, a, b } => lw.emit(Op::LogOr, [*d as u32, *a as u32, *b as u32, 0, 0]),
-        T::RedOr { d, s } => lw.emit(Op::RedOr, [*d as u32, *s as u32, 0, 0, 0]),
-        T::RedAnd { d, s, mask } => lw.emit(Op::RedAnd, [*d as u32, *s as u32, n32(*mask)?, 0, 0]),
-        T::RedXor { d, s } => lw.emit(Op::RedXor, [*d as u32, *s as u32, 0, 0, 0]),
+        T::LogNot { d, s } => lw.emit(Op::LogNot, [*d as u32, *s as u32, 0, 0, 0, 0, 0]),
+        T::LogAnd { d, a, b } => lw.emit(Op::LogAnd, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]),
+        T::LogOr { d, a, b } => lw.emit(Op::LogOr, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]),
+        T::RedOr { d, s } => lw.emit(Op::RedOr, [*d as u32, *s as u32, 0, 0, 0, 0, 0]),
+        T::RedAnd { d, s, mask } => lw.emit(Op::RedAnd, [*d as u32, *s as u32, n32(*mask)?, 0, 0, 0, 0]),
+        T::RedXor { d, s } => lw.emit(Op::RedXor, [*d as u32, *s as u32, 0, 0, 0, 0, 0]),
 
         // ---- concatenation and replication -------------------------------
         T::Concat2 { d, a, wa, b, wb } => {
@@ -762,7 +763,7 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             } else {
                 lw.emit(
                     Op::Concat2,
-                    [*d as u32, *a as u32, *wa as u32, *b as u32, *wb as u32],
+                    [*d as u32, *a as u32, *wa as u32, *b as u32, *wb as u32, 0, 0],
                 );
             }
         }
@@ -790,7 +791,7 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             let hi = lw.tmp();
             lw.emit(
                 Op::Concat2,
-                [hi, *a as u32, *wa as u32, *b as u32, *wb as u32],
+                [hi, *a as u32, *wa as u32, *b as u32, *wb as u32, 0, 0],
             );
             lw.emit(
                 Op::Concat2,
@@ -800,7 +801,8 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                     *wa as u32 + *wb as u32,
                     *c as u32,
                     *wc as u32,
-                ],
+                        0,
+                        0,],
             );
         }
         T::Concat { d, parts } => {
@@ -821,19 +823,19 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             // Build from the least-significant part upward.
             let mut acc = lw.tmp();
             let (last, last_w) = parts[parts.len() - 1];
-            lw.emit(Op::Range, [acc, last as u32, 0, mask_of(last_w as u32), 0]);
+            lw.emit(Op::Range, [acc, last as u32, 0, mask_of(last_w as u32), 0, 0, 0]);
             let mut acc_w = last_w as u32;
             for (reg, w) in parts[..parts.len() - 1].iter().rev() {
                 if acc_w + *w as u32 > 32 {
                     return Err(Reject::Wide(acc_w + *w as u32));
                 }
                 let next = lw.tmp();
-                lw.emit(Op::Concat2, [next, *reg as u32, *w as u32, acc, acc_w]);
+                lw.emit(Op::Concat2, [next, *reg as u32, *w as u32, acc, acc_w, 0, 0]);
                 acc = next;
                 acc_w += *w as u32;
             }
             // The final range truncates to the declared width.
-            lw.emit(Op::Range, [*d as u32, acc, 0, mask_of(acc_w), 0]);
+            lw.emit(Op::Range, [*d as u32, acc, 0, mask_of(acc_w), 0, 0, 0]);
         }
         T::Repl { d, s, w, count } => repl_into(lw, *d as u32, *s as u32, *w, *count)?,
 
@@ -844,9 +846,9 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             if (sw >= 33 || *mask > u32::MAX as u64) && low_contiguous {
                 let bits = 64 - mask.leading_zeros();
                 lw.track_wide(64)?;
-                lw.emit(Op::WRangeStore, [*sig, 0, *s as u32, bits, 0]);
+                lw.emit(Op::WRangeStore, [*sig, 0, *s as u32, bits, 0, 0, 0]);
             } else {
-                lw.emit(Op::Store, [*sig, *s as u32, n32(*mask)?, 0, 0]);
+                lw.emit(Op::Store, [*sig, *s as u32, n32(*mask)?, 0, 0, 0, 0]);
             }
         }
         T::StoreNba { sig, s, w, mask } => {
@@ -856,9 +858,9 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             if (sw >= 33 || *mask > u32::MAX as u64) && low_contiguous {
                 let bits = 64 - mask.leading_zeros();
                 lw.track_wide(64)?;
-                lw.emit(Op::WRangeStoreNba, [*sig, 0, *s as u32, bits, 0]);
+                lw.emit(Op::WRangeStoreNba, [*sig, 0, *s as u32, bits, 0, 0, 0]);
             } else {
-                lw.emit(Op::StoreNba, [*sig, *s as u32, *w, n32(*mask)?, 0]);
+                lw.emit(Op::StoreNba, [*sig, *s as u32, *w, n32(*mask)?, 0, 0, 0]);
             }
         }
         T::ConstStoreNba { sig, v, w } => {
@@ -875,10 +877,10 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                 lw.const_words.push((*v & u64::from(u32::MAX)) as u32);
                 lw.const_words.push((*v >> 32) as u32);
                 lw.track_wide(64)?;
-                lw.emit(Op::WConst, [t, offset, 2, 0, 0]);
-                lw.emit(Op::WStoreNba, [*sig, t, *w, 0, 0]);
+                lw.emit(Op::WConst, [t, offset, 2, 0, 0, 0, 0]);
+                lw.emit(Op::WStoreNba, [*sig, t, *w, 0, 0, 0, 0]);
             } else {
-                lw.emit(Op::ConstStoreNba, [*sig, n32(*v)?, *w, 0, 0]);
+                lw.emit(Op::ConstStoreNba, [*sig, n32(*v)?, *w, 0, 0, 0, 0]);
             }
         }
         T::RangeStore {
@@ -887,7 +889,7 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             lo,
             s,
             mask,
-        } => lw.emit(Op::RangeStore, [*sig, *hi, *lo, *s as u32, n32(*mask)?]),
+        } => lw.emit(Op::RangeStore, [*sig, *hi, *lo, *s as u32, n32(*mask)?, 0, 0]),
         T::RangeStoreNba {
             sig,
             hi,
@@ -896,15 +898,15 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             mask,
         } => {
             lw.nba_writes += 1;
-            lw.emit(Op::RangeStoreNba, [*sig, *hi, *lo, *s as u32, n32(*mask)?])
+            lw.emit(Op::RangeStoreNba, [*sig, *hi, *lo, *s as u32, n32(*mask)?, 0, 0])
         }
         // Constant fill of a wide signal window: `f3` carries the fill bit.
         T::RangeFillW { sig, hi, lo, bit } => {
-            lw.emit(Op::RangeFillW, [*sig, *hi, *lo, *bit as u32, 0])
+            lw.emit(Op::RangeFillW, [*sig, *hi, *lo, *bit as u32, 0, 0, 0])
         }
         T::RangeFillNbaW { sig, hi, lo, bit } => {
             lw.nba_writes += 1;
-            lw.emit(Op::RangeFillNbaW, [*sig, *hi, *lo, *bit as u32, 0])
+            lw.emit(Op::RangeFillNbaW, [*sig, *hi, *lo, *bit as u32, 0, 0, 0])
         }
         T::RangeStoreW {
             sig,
@@ -912,7 +914,7 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             lo,
             s,
             mask,
-        } => lw.emit(Op::RangeStoreW, [*sig, *hi, *lo, *s as u32, n32(*mask)?]),
+        } => lw.emit(Op::RangeStoreW, [*sig, *hi, *lo, *s as u32, n32(*mask)?, 0, 0]),
         T::RangeStoreNbaW {
             sig,
             hi,
@@ -921,22 +923,22 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             mask,
         } => {
             lw.nba_writes += 1;
-            lw.emit(Op::RangeStoreNbaW, [*sig, *hi, *lo, *s as u32, n32(*mask)?])
+            lw.emit(Op::RangeStoreNbaW, [*sig, *hi, *lo, *s as u32, n32(*mask)?, 0, 0])
         }
         T::SigRangeDyn {
             d, sig, i, w, sw, ..
         } => lw.emit(
             Op::SigRangeDyn,
-            [*d as u32, *sig, *i as u32, *w as u32, *sw],
+            [*d as u32, *sig, *i as u32, *w as u32, *sw, 0, 0],
         ),
         T::BitStoreDyn { sig, i, s, w } => {
-            lw.emit(Op::BitStoreDyn, [*sig, *i as u32, *s as u32, *w, 0])
+            lw.emit(Op::BitStoreDyn, [*sig, *i as u32, *s as u32, *w, 0, 0, 0])
         }
         T::RangeStoreDyn {
             sig, i, s, w, sw, ..
         } => lw.emit(
             Op::RangeStoreDyn,
-            [*sig, *i as u32, *s as u32, *w as u32, *sw],
+            [*sig, *i as u32, *s as u32, *w as u32, *sw, 0, 0],
         ),
         T::RangeStoreNbaDyn {
             sig, i, s, w, sw, ..
@@ -944,7 +946,7 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             lw.nba_writes += 1;
             lw.emit(
                 Op::RangeStoreNbaDyn,
-                [*sig, *i as u32, *s as u32, *w as u32, *sw],
+                [*sig, *i as u32, *s as u32, *w as u32, *sw, 0, 0],
             );
         }
 
@@ -956,15 +958,15 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                 // wide descriptors carry the explicit cell width instead.
                 let off = wide_elem_desc(lw, op.first, op.lo, op.hi, op.w)?;
                 lw.track_wide(op.w)?;
-                lw.emit(Op::WElemLoad, [off, op.idx as u32, op.s as u32, op.w, 0]);
+                lw.emit(Op::WElemLoad, [off, op.idx as u32, op.s as u32, op.w, 0, 0, 0]);
             } else {
                 let off = elem_desc(lw, op.first, op.lo, op.hi, op.mask, op.w)?;
-                lw.emit(Op::ElemLoad, [off, op.idx as u32, op.s as u32, op.w, 0]);
+                lw.emit(Op::ElemLoad, [off, op.idx as u32, op.s as u32, op.w, 0, 0, 0]);
             }
         }
         T::ElemStore(op) => {
             let off = elem_desc(lw, op.first, op.lo, op.hi, op.mask, op.w)?;
-            lw.emit(Op::ElemStore, [off, op.idx as u32, op.s as u32, op.w, 0]);
+            lw.emit(Op::ElemStore, [off, op.idx as u32, op.s as u32, op.w, 0, 0, 0]);
         }
         T::ElemBitStore(b) => {
             let (first, lo, hi, idx, bit, s, w) = (&b.first, &b.lo, &b.hi, &b.idx, &b.bit, &b.s, &b.w);
@@ -978,19 +980,19 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             let t_sh = lw.tmp();
             let t_nsh = lw.tmp();
             let t_v = lw.tmp();
-            lw.emit(Op::ElemLoad, [off, *idx as u32, t_old, *w, 0]);
-            lw.emit(Op::Const, [t_one, 1, 0, 0, 0]);
-            lw.emit(Op::Shl, [t_sh, t_one, *bit as u32, *w, elem_mask]);
-            lw.emit(Op::Not, [t_nsh, t_sh, elem_mask, 0, 0]);
-            lw.emit(Op::And, [t_old, t_old, t_nsh, 0, 0]);
-            lw.emit(Op::Shl, [t_v, *s as u32, *bit as u32, *w, elem_mask]);
-            lw.emit(Op::Or, [t_old, t_old, t_v, 0, 0]);
-            lw.emit(Op::ElemStore, [off, *idx as u32, t_old, *w, 0]);
+            lw.emit(Op::ElemLoad, [off, *idx as u32, t_old, *w, 0, 0, 0]);
+            lw.emit(Op::Const, [t_one, 1, 0, 0, 0, 0, 0]);
+            lw.emit(Op::Shl, [t_sh, t_one, *bit as u32, *w, elem_mask, 0, 0]);
+            lw.emit(Op::Not, [t_nsh, t_sh, elem_mask, 0, 0, 0, 0]);
+            lw.emit(Op::And, [t_old, t_old, t_nsh, 0, 0, 0, 0]);
+            lw.emit(Op::Shl, [t_v, *s as u32, *bit as u32, *w, elem_mask, 0, 0]);
+            lw.emit(Op::Or, [t_old, t_old, t_v, 0, 0, 0, 0]);
+            lw.emit(Op::ElemStore, [off, *idx as u32, t_old, *w, 0, 0, 0]);
         }
         T::ElemStoreNba(op) => {
             lw.nba_writes += 1;
             let off = elem_desc(lw, op.first, op.lo, op.hi, op.mask, op.w)?;
-            lw.emit(Op::ElemStoreNba, [off, op.idx as u32, op.s as u32, op.w, 0]);
+            lw.emit(Op::ElemStoreNba, [off, op.idx as u32, op.s as u32, op.w, 0, 0, 0]);
         }
         T::ElemStoreNbaFromSig(f) => {
             lw.nba_writes += 1;
@@ -998,7 +1000,7 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             let off = elem_desc(lw, op.first, op.lo, op.hi, op.mask, op.w)?;
             lw.emit(
                 Op::ElemStoreNbaFromSig,
-                [off, op.idx as u32, f.sig, f.dl as u32, op.w],
+                [off, op.idx as u32, f.sig, f.dl as u32, op.w, 0, 0],
             );
         }
         T::NbaFromElem(op) => {
@@ -1007,18 +1009,18 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             let off = elem_desc(lw, op.first, op.lo, op.hi, mask, op.w)?;
             lw.emit(
                 Op::NbaFromElem,
-                [off, op.dst, op.idx_sig, op.w, op.two_state as u32],
+                [off, op.dst, op.idx_sig, op.w, op.two_state as u32, 0, 0],
             );
         }
         T::WElemLoad(op) => {
             let off = wide_elem_desc(lw, op.first, op.lo, op.hi, op.w)?;
             lw.track_wide(op.w)?;
-            lw.emit(Op::WElemLoad, [off, op.idx as u32, op.s as u32, op.w, 0]);
+            lw.emit(Op::WElemLoad, [off, op.idx as u32, op.s as u32, op.w, 0, 0, 0]);
         }
         T::WElemStore(op) => {
             let off = wide_elem_desc(lw, op.first, op.lo, op.hi, op.w)?;
             lw.track_wide(op.w)?;
-            lw.emit(Op::WElemStore, [off, op.idx as u32, op.s as u32, op.w, 0]);
+            lw.emit(Op::WElemStore, [off, op.idx as u32, op.s as u32, op.w, 0, 0, 0]);
         }
         T::WElemStoreNba(op) => {
             let off = wide_elem_desc(lw, op.first, op.lo, op.hi, op.w)?;
@@ -1026,7 +1028,7 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             lw.nba_writes += 1;
             lw.emit(
                 Op::WElemStoreNba,
-                [off, op.idx as u32, op.s as u32, op.w, 0],
+                [off, op.idx as u32, op.s as u32, op.w, 0, 0, 0],
             );
         }
         T::WNbaFromElem(op) => {
@@ -1035,23 +1037,23 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             lw.nba_writes += 1;
             lw.emit(
                 Op::WNbaFromElem,
-                [off, op.dst, op.idx_sig, op.w, op.two_state as u32],
+                [off, op.dst, op.idx_sig, op.w, op.two_state as u32, 0, 0],
             );
         }
 
         // ---- control -----------------------------------------------------
-        T::BrFalse { s, t } => lw.branch(Op::BrFalse, [*s as u32, 0, 0, 0, 0], 1, *t),
-        T::BrNz { s, t } => lw.branch(Op::BrNz, [*s as u32, 0, 0, 0, 0], 1, *t),
+        T::BrFalse { s, t } => lw.branch(Op::BrFalse, [*s as u32, 0, 0, 0, 0, 0, 0], 1, *t),
+        T::BrNz { s, t } => lw.branch(Op::BrNz, [*s as u32, 0, 0, 0, 0, 0, 0], 1, *t),
         T::BrSigFalse { sig, bit, t } => {
-            lw.branch(Op::BrSigFalse, [*sig, *bit as u32, 0, 0, 0], 2, *t)
+            lw.branch(Op::BrSigFalse, [*sig, *bit as u32, 0, 0, 0, 0, 0], 2, *t)
         }
-        T::Jmp { t } => lw.branch(Op::Jmp, [0; 5], 0, *t),
+        T::Jmp { t } => lw.branch(Op::Jmp, [0; 7], 0, *t),
         // A loop back-edge's Ctrl-C poll has no device meaning: the batch
         // runner bounds every dispatch with a fuel budget instead.
-        T::JmpPoll { t } => lw.branch(Op::Jmp, [0; 5], 0, *t),
-        T::LoopPoll => lw.emit(Op::Nop, [0; 5]),
-        T::SaveSig { .. } => lw.emit(Op::Nop, [0; 5]),
-        T::DropXz { .. } => lw.emit(Op::Nop, [0; 5]),
+        T::JmpPoll { t } => lw.branch(Op::Jmp, [0; 7], 0, *t),
+        T::LoopPoll => lw.emit(Op::Nop, [0; 7]),
+        T::SaveSig { .. } => lw.emit(Op::Nop, [0; 7]),
+        T::DropXz { .. } => lw.emit(Op::Nop, [0; 7]),
 
         // ---- case jump tables ---------------------------------------------
         T::CaseJmp { s, cj } => {
@@ -1062,7 +1064,7 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                 lw.jump_words.push(0);
                 lw.table_fixups.push((slot, t));
             }
-            lw.branch(Op::CaseJmp, [*s as u32, off, len, 0, 0], 3, cj.default);
+            lw.branch(Op::CaseJmp, [*s as u32, off, len, 0, 0, 0, 0], 3, cj.default);
         }
         T::CaseMaskJmp { s, mj: cm } => {
             let off = lw.jump_words.len() as u32;
@@ -1073,7 +1075,7 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             }
             lw.emit(
                 Op::CaseMaskJmp,
-                [*s as u32, n32(cm.mask)?, cm.lo as u32, n32(cm.wmask)?, off],
+                [*s as u32, n32(cm.mask)?, cm.lo as u32, n32(cm.wmask)?, off, 0, 0],
             );
         }
 
@@ -1082,12 +1084,12 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
         // keeps the device opcode set small and keeps one implementation of
         // each semantic in the shader.
         T::LoadSigNot { dl, d, sig } => {
-            lw.emit(Op::LoadSig, [*dl as u32, *sig, 0, 0, 0]);
-            lw.emit(Op::LogNot, [*d as u32, *dl as u32, 0, 0, 0]);
+            lw.emit(Op::LoadSig, [*dl as u32, *sig, 0, 0, 0, 0, 0]);
+            lw.emit(Op::LogNot, [*d as u32, *dl as u32, 0, 0, 0, 0, 0]);
         }
         T::LoadSig2 { d1, sig1, d2, sig2 } => {
-            lw.emit(Op::LoadSig, [*d1 as u32, *sig1, 0, 0, 0]);
-            lw.emit(Op::LoadSig, [*d2 as u32, *sig2, 0, 0, 0]);
+            lw.emit(Op::LoadSig, [*d1 as u32, *sig1, 0, 0, 0, 0, 0]);
+            lw.emit(Op::LoadSig, [*d2 as u32, *sig2, 0, 0, 0, 0, 0]);
         }
         T::SigBit2 {
             d1,
@@ -1097,12 +1099,12 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             sig2,
             bit2,
         } => {
-            lw.emit(Op::SigBit, [*d1 as u32, *sig1, *bit1 as u32, 0, 0]);
-            lw.emit(Op::SigBit, [*d2 as u32, *sig2, *bit2 as u32, 0, 0]);
+            lw.emit(Op::SigBit, [*d1 as u32, *sig1, *bit1 as u32, 0, 0, 0, 0]);
+            lw.emit(Op::SigBit, [*d2 as u32, *sig2, *bit2 as u32, 0, 0, 0, 0]);
         }
         T::SigBitNot { db, d, sig, bit } => {
-            lw.emit(Op::SigBit, [*db as u32, *sig, *bit as u32, 0, 0]);
-            lw.emit(Op::LogNot, [*d as u32, *db as u32, 0, 0, 0]);
+            lw.emit(Op::SigBit, [*db as u32, *sig, *bit as u32, 0, 0, 0, 0]);
+            lw.emit(Op::LogNot, [*d as u32, *db as u32, 0, 0, 0, 0, 0]);
         }
         T::SigRangeEqC {
             dr,
@@ -1114,9 +1116,9 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
         } => {
             lw.emit(
                 Op::SigRange,
-                [*dr as u32, *sig, *lo as u32, mask_of(*w as u32), 0],
+                [*dr as u32, *sig, *lo as u32, mask_of(*w as u32), 0, 0, 0],
             );
-            lw.emit(Op::EqC, [*d as u32, *dr as u32, n32(*k)?, 0, 0]);
+            lw.emit(Op::EqC, [*d as u32, *dr as u32, n32(*k)?, 0, 0, 0, 0]);
         }
         T::SigRangeAnd {
             dr,
@@ -1127,8 +1129,8 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             a,
             b,
         } => {
-            lw.emit(Op::SigRange, [*dr as u32, *sig, *lo as u32, n32(*mask)?, 0]);
-            lw.emit(Op::And, [*d as u32, *a as u32, *b as u32, 0, 0]);
+            lw.emit(Op::SigRange, [*dr as u32, *sig, *lo as u32, n32(*mask)?, 0, 0, 0]);
+            lw.emit(Op::And, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
         }
         T::SigRangeEq {
             dr,
@@ -1139,20 +1141,20 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             a,
             b,
         } => {
-            lw.emit(Op::SigRange, [*dr as u32, *sig, *lo as u32, n32(*mask)?, 0]);
-            lw.emit(Op::Eq, [*d as u32, *a as u32, *b as u32, 0, 0]);
+            lw.emit(Op::SigRange, [*dr as u32, *sig, *lo as u32, n32(*mask)?, 0, 0, 0]);
+            lw.emit(Op::Eq, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
         }
         T::LoadSigLogAnd { dl, sig, d, a, b } => {
-            lw.emit(Op::LoadSig, [*dl as u32, *sig, 0, 0, 0]);
-            lw.emit(Op::LogAnd, [*d as u32, *a as u32, *b as u32, 0, 0]);
+            lw.emit(Op::LoadSig, [*dl as u32, *sig, 0, 0, 0, 0, 0]);
+            lw.emit(Op::LogAnd, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
         }
         T::LoadSigLogOr { dl, sig, d, a, b } => {
-            lw.emit(Op::LoadSig, [*dl as u32, *sig, 0, 0, 0]);
-            lw.emit(Op::LogOr, [*d as u32, *a as u32, *b as u32, 0, 0]);
+            lw.emit(Op::LoadSig, [*dl as u32, *sig, 0, 0, 0, 0, 0]);
+            lw.emit(Op::LogOr, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
         }
         T::LoadSigAnd { dl, sig, d, a, b } => {
-            lw.emit(Op::LoadSig, [*dl as u32, *sig, 0, 0, 0]);
-            lw.emit(Op::And, [*d as u32, *a as u32, *b as u32, 0, 0]);
+            lw.emit(Op::LoadSig, [*dl as u32, *sig, 0, 0, 0, 0, 0]);
+            lw.emit(Op::And, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
         }
         T::LoadSigSigRange {
             dl,
@@ -1162,8 +1164,8 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             lo,
             mask,
         } => {
-            lw.emit(Op::LoadSig, [*dl as u32, *sig, 0, 0, 0]);
-            lw.emit(Op::SigRange, [*d as u32, *sig2, *lo as u32, n32(*mask)?, 0]);
+            lw.emit(Op::LoadSig, [*dl as u32, *sig, 0, 0, 0, 0, 0]);
+            lw.emit(Op::SigRange, [*d as u32, *sig2, *lo as u32, n32(*mask)?, 0, 0, 0]);
         }
         T::LoadSigRepl {
             dl,
@@ -1172,24 +1174,24 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             w,
             count,
         } => {
-            lw.emit(Op::LoadSig, [*dl as u32, *sig, 0, 0, 0]);
+            lw.emit(Op::LoadSig, [*dl as u32, *sig, 0, 0, 0, 0, 0]);
             repl_into(lw, *d as u32, *dl as u32, *w, *count)?;
         }
         T::LogNotAnd { dn, s, d, a, b } => {
-            lw.emit(Op::LogNot, [*dn as u32, *s as u32, 0, 0, 0]);
-            lw.emit(Op::And, [*d as u32, *a as u32, *b as u32, 0, 0]);
+            lw.emit(Op::LogNot, [*dn as u32, *s as u32, 0, 0, 0, 0, 0]);
+            lw.emit(Op::And, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
         }
         T::LogNotLogAnd { dn, s, d, a, b } => {
-            lw.emit(Op::LogNot, [*dn as u32, *s as u32, 0, 0, 0]);
-            lw.emit(Op::LogAnd, [*d as u32, *a as u32, *b as u32, 0, 0]);
+            lw.emit(Op::LogNot, [*dn as u32, *s as u32, 0, 0, 0, 0, 0]);
+            lw.emit(Op::LogAnd, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
         }
         T::LogAndStore { d, a, b, sig, mask } => {
-            lw.emit(Op::LogAnd, [*d as u32, *a as u32, *b as u32, 0, 0]);
-            lw.emit(Op::Store, [*sig, *d as u32, n32(*mask)?, 0, 0]);
+            lw.emit(Op::LogAnd, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
+            lw.emit(Op::Store, [*sig, *d as u32, n32(*mask)?, 0, 0, 0, 0]);
         }
         T::LogOrStore { d, a, b, sig, mask } => {
-            lw.emit(Op::LogOr, [*d as u32, *a as u32, *b as u32, 0, 0]);
-            lw.emit(Op::Store, [*sig, *d as u32, n32(*mask)?, 0, 0]);
+            lw.emit(Op::LogOr, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
+            lw.emit(Op::Store, [*sig, *d as u32, n32(*mask)?, 0, 0, 0, 0]);
         }
         T::AndOr {
             d1,
@@ -1199,8 +1201,8 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             a,
             b,
         } => {
-            lw.emit(Op::And, [*d1 as u32, *a1 as u32, *b1 as u32, 0, 0]);
-            lw.emit(Op::Or, [*d as u32, *a as u32, *b as u32, 0, 0]);
+            lw.emit(Op::And, [*d1 as u32, *a1 as u32, *b1 as u32, 0, 0, 0, 0]);
+            lw.emit(Op::Or, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
         }
         T::AndRangeStore {
             d,
@@ -1211,8 +1213,8 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             lo,
         } => {
             let mask = mask_of(*hi - *lo + 1);
-            lw.emit(Op::And, [*d as u32, *a as u32, *b as u32, 0, 0]);
-            lw.emit(Op::RangeStore, [*sig, *hi, *lo, *d as u32, mask]);
+            lw.emit(Op::And, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
+            lw.emit(Op::RangeStore, [*sig, *hi, *lo, *d as u32, mask, 0, 0]);
         }
         T::OrRangeStore {
             d,
@@ -1223,35 +1225,35 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
             lo,
         } => {
             let mask = mask_of(*hi - *lo + 1);
-            lw.emit(Op::Or, [*d as u32, *a as u32, *b as u32, 0, 0]);
-            lw.emit(Op::RangeStore, [*sig, *hi, *lo, *d as u32, mask]);
+            lw.emit(Op::Or, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
+            lw.emit(Op::RangeStore, [*sig, *hi, *lo, *d as u32, mask, 0, 0]);
         }
         T::ConstEq { dc, v, d, a, b } => {
-            lw.emit(Op::Const, [*dc as u32, n32(*v)?, 0, 0, 0]);
-            lw.emit(Op::Eq, [*d as u32, *a as u32, *b as u32, 0, 0]);
+            lw.emit(Op::Const, [*dc as u32, n32(*v)?, 0, 0, 0, 0, 0]);
+            lw.emit(Op::Eq, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
         }
         T::EqBrFalse { d, a, b, t } => {
-            lw.emit(Op::Eq, [*d as u32, *a as u32, *b as u32, 0, 0]);
-            lw.branch(Op::BrFalse, [*d as u32, 0, 0, 0, 0], 1, *t);
+            lw.emit(Op::Eq, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]);
+            lw.branch(Op::BrFalse, [*d as u32, 0, 0, 0, 0, 0, 0], 1, *t);
         }
         T::EqCBrFalse { d, s, k, t } => {
             lw.emit_eq_const(*d as u32, *s, *k)?;
-            lw.branch(Op::BrFalse, [*d as u32, 0, 0, 0, 0], 1, *t);
+            lw.branch(Op::BrFalse, [*d as u32, 0, 0, 0, 0, 0, 0], 1, *t);
         }
         T::LoadSigBrNz { dl, sig, t } => {
-            lw.emit(Op::LoadSig, [*dl as u32, *sig, 0, 0, 0]);
-            lw.branch(Op::BrNz, [*dl as u32, 0, 0, 0, 0], 1, *t);
+            lw.emit(Op::LoadSig, [*dl as u32, *sig, 0, 0, 0, 0, 0]);
+            lw.branch(Op::BrNz, [*dl as u32, 0, 0, 0, 0, 0, 0], 1, *t);
         }
         T::BrFalseLoadSig { s, t, dl, sig } => {
             // The load only happens on the not-taken path, so the branch comes
             // first and the load sits after it.
-            lw.branch(Op::BrFalse, [*s as u32, 0, 0, 0, 0], 1, *t);
-            lw.emit(Op::LoadSig, [*dl as u32, *sig, 0, 0, 0]);
+            lw.branch(Op::BrFalse, [*s as u32, 0, 0, 0, 0, 0, 0], 1, *t);
+            lw.emit(Op::LoadSig, [*dl as u32, *sig, 0, 0, 0, 0, 0]);
         }
 
         // ---- wide (65..=MAX_WIDTH-bit) two-state bank --------------------
         T::WLoadSig { d, sig } => {
-            lw.emit(Op::WLoadSig, [*d as u32, *sig, 0, 0, 0]);
+            lw.emit(Op::WLoadSig, [*d as u32, *sig, 0, 0, 0, 0, 0]);
         }
         T::WConst { d, v } => {
             let offset = lw.const_words.len() as u32;
@@ -1262,86 +1264,86 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                 words += 2;
             }
             lw.track_wide(v.len() as u32 * 64)?;
-            lw.emit(Op::WConst, [*d as u32, offset, words, 0, 0]);
+            lw.emit(Op::WConst, [*d as u32, offset, words, 0, 0, 0, 0]);
         }
-        T::WXor { d, a, b } => lw.emit(Op::WXor, [*d as u32, *a as u32, *b as u32, 0, 0]),
-        T::WAnd { d, a, b } => lw.emit(Op::WAnd, [*d as u32, *a as u32, *b as u32, 0, 0]),
-        T::WOr { d, a, b } => lw.emit(Op::WOr, [*d as u32, *a as u32, *b as u32, 0, 0]),
+        T::WXor { d, a, b } => lw.emit(Op::WXor, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]),
+        T::WAnd { d, a, b } => lw.emit(Op::WAnd, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]),
+        T::WOr { d, a, b } => lw.emit(Op::WOr, [*d as u32, *a as u32, *b as u32, 0, 0, 0, 0]),
         T::WNot { d, s, w } => {
             lw.track_wide(*w as u32)?;
-            lw.emit(Op::WNot, [*d as u32, *s as u32, *w as u32, 0, 0]);
+            lw.emit(Op::WNot, [*d as u32, *s as u32, *w as u32, 0, 0, 0, 0]);
         }
         T::WSel { d, c, a, b } => {
-            lw.emit(Op::WSel, [*d as u32, *c as u32, *a as u32, *b as u32, 0]);
+            lw.emit(Op::WSel, [*d as u32, *c as u32, *a as u32, *b as u32, 0, 0, 0]);
         }
-        T::WRedOr { d, s } => lw.emit(Op::WRedOr, [*d as u32, *s as u32, 0, 0, 0]),
-        T::WRedXor { d, s } => lw.emit(Op::WRedXor, [*d as u32, *s as u32, 0, 0, 0]),
-        T::Finish => lw.emit(Op::Finish, [0, 0, 0, 0, 0]),
+        T::WRedOr { d, s } => lw.emit(Op::WRedOr, [*d as u32, *s as u32, 0, 0, 0, 0, 0]),
+        T::WRedXor { d, s } => lw.emit(Op::WRedXor, [*d as u32, *s as u32, 0, 0, 0, 0, 0]),
+        T::Finish => lw.emit(Op::Finish, [0, 0, 0, 0, 0, 0, 0]),
         T::SExt { r, from, to } => {
             lw.track_wide(*to as u32)?;
-            lw.emit(Op::SExt, [*r as u32, *from as u32, *to as u32, 0, 0]);
+            lw.emit(Op::SExt, [*r as u32, *from as u32, *to as u32, 0, 0, 0, 0]);
         }
         T::WRedAnd { d, s, w } => {
             lw.track_wide(*w as u32)?;
-            lw.emit(Op::WRedAnd, [*d as u32, *s as u32, *w as u32, 0, 0]);
+            lw.emit(Op::WRedAnd, [*d as u32, *s as u32, *w as u32, 0, 0, 0, 0]);
         }
         T::RangeFromW { d, s, lo, mask } => {
             lw.emit(
                 Op::WRangeFromW,
-                [*d as u32, *s as u32, *lo as u32, n32(*mask)?, 0],
+                [*d as u32, *s as u32, *lo as u32, n32(*mask)?, 0, 0, 0],
             );
         }
         T::BitFromW { d, s, bit } => {
-            lw.emit(Op::WBitFromW, [*d as u32, *s as u32, *bit as u32, 0, 0]);
+            lw.emit(Op::WBitFromW, [*d as u32, *s as u32, *bit as u32, 0, 0, 0, 0]);
         }
         T::WMask { d, w } => {
             lw.track_wide(*w as u32)?;
-            lw.emit(Op::WMask, [*d as u32, 0, *w as u32, 0, 0]);
+            lw.emit(Op::WMask, [*d as u32, 0, *w as u32, 0, 0, 0, 0]);
         }
-        T::WFromN { r } => lw.emit(Op::WFromN, [*r as u32, 0, 0, 0, 0]),
-        T::NFromW { r, mask } => lw.emit(Op::NFromW, [*r as u32, n32(*mask)?, 0, 0, 0]),
-        T::WStore { sig, s } => lw.emit(Op::WStore, [*sig, *s as u32, 0, 0, 0]),
+        T::WFromN { r } => lw.emit(Op::WFromN, [*r as u32, 0, 0, 0, 0, 0, 0]),
+        T::NFromW { r, mask } => lw.emit(Op::NFromW, [*r as u32, n32(*mask)?, 0, 0, 0, 0, 0]),
+        T::WStore { sig, s } => lw.emit(Op::WStore, [*sig, *s as u32, 0, 0, 0, 0, 0]),
         T::WStoreNba { sig, s, w } => {
             lw.nba_writes += 1;
             lw.track_wide(*w)?;
-            lw.emit(Op::WStoreNba, [*sig, *s as u32, *w, 0, 0]);
+            lw.emit(Op::WStoreNba, [*sig, *s as u32, *w, 0, 0, 0, 0]);
         }
         T::WRangeStore { sig, lo, s, w } => {
             lw.track_wide(*w)?;
-            lw.emit(Op::WRangeStore, [*sig, *lo, *s as u32, *w, 0]);
+            lw.emit(Op::WRangeStore, [*sig, *lo, *s as u32, *w, 0, 0, 0]);
         }
         T::WRangeStoreNba { sig, lo, s, w } => {
             lw.nba_writes += 1;
             lw.track_wide(*w)?;
-            lw.emit(Op::WRangeStoreNba, [*sig, *lo, *s as u32, *w, 0]);
+            lw.emit(Op::WRangeStoreNba, [*sig, *lo, *s as u32, *w, 0, 0, 0]);
         }
         T::WSigRange { d, sig, lo, w } => {
             lw.track_wide(*w as u32)?;
-            lw.emit(Op::WSigRange, [*d as u32, *sig, *lo as u32, *w as u32, 0]);
+            lw.emit(Op::WSigRange, [*d as u32, *sig, *lo as u32, *w as u32, 0, 0, 0]);
         }
         T::WRepl { d, s, w, count } => {
             let total = *w as u32 * *count as u32;
             lw.track_wide(total)?;
             lw.emit(
                 Op::WRepl,
-                [*d as u32, *s as u32, *w as u32, *count as u32, 0],
+                [*d as u32, *s as u32, *w as u32, *count as u32, 0, 0, 0],
             );
         }
         T::WRange { d, s, lo, w } => {
             lw.track_wide(*w as u32)?;
-            lw.emit(Op::WRange, [*d as u32, *s as u32, *lo as u32, *w as u32, 0]);
+            lw.emit(Op::WRange, [*d as u32, *s as u32, *lo as u32, *w as u32, 0, 0, 0]);
         }
         T::WAShr { d, s, amt, w } => {
             lw.track_wide(*w)?;
-            lw.emit(Op::WAShr, [*d as u32, *s as u32, *amt as u32, *w, 0]);
+            lw.emit(Op::WAShr, [*d as u32, *s as u32, *amt as u32, *w, 0, 0, 0]);
         }
         T::WShl { d, a, b, w } => {
             lw.track_wide(*w as u32)?;
-            lw.emit(Op::WShl, [*d as u32, *a as u32, *b as u32, *w as u32, 0]);
+            lw.emit(Op::WShl, [*d as u32, *a as u32, *b as u32, *w as u32, 0, 0, 0]);
         }
         T::WShr { d, a, b, w } => {
             lw.track_wide(*w as u32)?;
-            lw.emit(Op::WShr, [*d as u32, *a as u32, *b as u32, *w as u32, 0]);
+            lw.emit(Op::WShr, [*d as u32, *a as u32, *b as u32, *w as u32, 0, 0, 0]);
         }
         T::WConcat { d, parts } => {
             let total: u32 = parts.iter().map(|(_, w, _)| *w as u32).sum();
@@ -1355,11 +1357,11 @@ fn lower_insn(lw: &mut Lowerer, insn: &TsInsn) -> Result<(), Reject> {
                 let seed = if idx == 0 { 1u32 } else { 0u32 };
                 lw.emit(
                     Op::WConcatPart,
-                    [acc, r as u32, pw as u32, wide as u32, seed],
+                    [acc, r as u32, pw as u32, wide as u32, seed, 0, 0],
                 );
             }
             if acc != *d as u32 {
-                lw.emit(Op::WCopy, [*d as u32, acc, 0, 0, 0]);
+                lw.emit(Op::WCopy, [*d as u32, acc, 0, 0, 0, 0, 0]);
             }
         }
 
@@ -1415,22 +1417,22 @@ fn repl_into(lw: &mut Lowerer, d: u32, src: u32, w: u8, count: u8) -> Result<(),
         return Err(Reject::Wide(total));
     }
     if count <= 1 {
-        lw.emit(Op::Range, [d, src, 0, mask_of(w as u32), 0]);
+        lw.emit(Op::Range, [d, src, 0, mask_of(w as u32), 0, 0, 0]);
         return Ok(());
     }
     // `Range` masks the part to `w` bits; each further repetition is one
     // concat of the accumulated value with the part.
     let part = lw.tmp();
-    lw.emit(Op::Range, [part, src, 0, mask_of(w as u32), 0]);
+    lw.emit(Op::Range, [part, src, 0, mask_of(w as u32), 0, 0, 0]);
     let mut acc = part;
     let mut acc_w = w as u32;
     for _ in 1..count {
         let next = lw.tmp();
-        lw.emit(Op::Concat2, [next, acc, acc_w, part, w as u32]);
+        lw.emit(Op::Concat2, [next, acc, acc_w, part, w as u32, 0, 0]);
         acc = next;
         acc_w += w as u32;
     }
-    lw.emit(Op::Range, [d, acc, 0, mask_of(acc_w), 0]);
+    lw.emit(Op::Range, [d, acc, 0, mask_of(acc_w), 0, 0, 0]);
     Ok(())
 }
 

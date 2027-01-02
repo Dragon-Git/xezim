@@ -402,57 +402,57 @@ fn kernel_matches_reference_on_random_programs() {
             let b = next(&mut seed);
             let c = next(&mut seed);
             let insn = match op {
-                0 => ir::Insn::new(ir::Op::Const, [r(a), c as u32, 0, 0, 0]),
-                1 => ir::Insn::new(ir::Op::LoadSig, [r(a), (c % 4) as u32, 0, 0, 0]),
-                2 => ir::Insn::new(ir::Op::Xor, [r(a), r(b), r(c), 0, 0]),
-                3 => ir::Insn::new(ir::Op::And, [r(a), r(b), r(c), 0, 0]),
-                4 => ir::Insn::new(ir::Op::Or, [r(a), r(b), r(c), 0, 0]),
-                5 => ir::Insn::new(ir::Op::Not, [r(a), r(b), (c % 0x1_0000) as u32, 0, 0]),
-                6 => ir::Insn::new(ir::Op::Add, [r(a), r(b), r(c), u32::MAX, 0]),
-                7 => ir::Insn::new(ir::Op::Sub, [r(a), r(b), r(c), u32::MAX, 0]),
-                8 => ir::Insn::new(ir::Op::Mul, [r(a), r(b), r(c), u32::MAX, 0]),
-                9 => ir::Insn::new(ir::Op::Negate, [r(a), r(b), u32::MAX, 0, 0]),
+                0 => ir::Insn::new(ir::Op::Const, [r(a), c as u32, 0, 0, 0, 0, 0]),
+                1 => ir::Insn::new(ir::Op::LoadSig, [r(a), (c % 4) as u32, 0, 0, 0, 0, 0]),
+                2 => ir::Insn::new(ir::Op::Xor, [r(a), r(b), r(c), 0, 0, 0, 0]),
+                3 => ir::Insn::new(ir::Op::And, [r(a), r(b), r(c), 0, 0, 0, 0]),
+                4 => ir::Insn::new(ir::Op::Or, [r(a), r(b), r(c), 0, 0, 0, 0]),
+                5 => ir::Insn::new(ir::Op::Not, [r(a), r(b), (c % 0x1_0000) as u32, 0, 0, 0, 0]),
+                6 => ir::Insn::new(ir::Op::Add, [r(a), r(b), r(c), u32::MAX, 0, 0, 0]),
+                7 => ir::Insn::new(ir::Op::Sub, [r(a), r(b), r(c), u32::MAX, 0, 0, 0]),
+                8 => ir::Insn::new(ir::Op::Mul, [r(a), r(b), r(c), u32::MAX, 0, 0, 0]),
+                9 => ir::Insn::new(ir::Op::Negate, [r(a), r(b), u32::MAX, 0, 0, 0, 0]),
                 10 => {
                     let w = 1 + (c % 31) as u32;
-                    ir::Insn::new(ir::Op::Shl, [r(a), r(b), r(c), w, mask_of(w)])
+                    ir::Insn::new(ir::Op::Shl, [r(a), r(b), r(c), w, mask_of(w), 0, 0])
                 }
                 11 => {
                     let w = 1 + (c % 32) as u32;
-                    ir::Insn::new(ir::Op::Shr, [r(a), r(b), r(c), w, 0])
+                    ir::Insn::new(ir::Op::Shr, [r(a), r(b), r(c), w, 0, 0, 0])
                 }
                 12 => {
                     let w = 1 + (c % 32) as u32;
-                    ir::Insn::new(ir::Op::AShr, [r(a), r(b), r(c), w, 0])
+                    ir::Insn::new(ir::Op::AShr, [r(a), r(b), r(c), w, 0, 0, 0])
                 }
-                13 => ir::Insn::new(ir::Op::Eq, [r(a), r(b), r(c), 0, 0]),
-                14 => ir::Insn::new(ir::Op::Lt, [r(a), r(b), r(c), 0, 0]),
-                15 => ir::Insn::new(ir::Op::Geq, [r(a), r(b), r(c), 0, 0]),
+                13 => ir::Insn::new(ir::Op::Eq, [r(a), r(b), r(c), 0, 0, 0, 0]),
+                14 => ir::Insn::new(ir::Op::Lt, [r(a), r(b), r(c), 0, 0, 0, 0]),
+                15 => ir::Insn::new(ir::Op::Geq, [r(a), r(b), r(c), 0, 0, 0, 0]),
                 16 => {
                     let kind = (c % 4) as u32;
                     let sa = (c % 32) as u32;
                     let sb = (b % 32) as u32;
-                    ir::Insn::new(ir::Op::CmpS, [r(a), r(b), r(c), kind, sa | (sb << 8)])
+                    ir::Insn::new(ir::Op::CmpS, [r(a), r(b), r(c), kind, sa | (sb << 8), 0, 0])
                 }
-                17 => ir::Insn::new(ir::Op::Sel, [r(a), r(b), r(c), r(a + 1), u32::MAX]),
-                18 => ir::Insn::new(ir::Op::LogNot, [r(a), r(b), 0, 0, 0]),
-                19 => ir::Insn::new(ir::Op::RedXor, [r(a), r(b), 0, 0, 0]),
-                20 => ir::Insn::new(ir::Op::RedAnd, [r(a), r(b), mask_of((c % 32) as u32), 0, 0]),
+                17 => ir::Insn::new(ir::Op::Sel, [r(a), r(b), r(c), r(a + 1), u32::MAX, 0, 0]),
+                18 => ir::Insn::new(ir::Op::LogNot, [r(a), r(b), 0, 0, 0, 0, 0]),
+                19 => ir::Insn::new(ir::Op::RedXor, [r(a), r(b), 0, 0, 0, 0, 0]),
+                20 => ir::Insn::new(ir::Op::RedAnd, [r(a), r(b), mask_of((c % 32) as u32), 0, 0, 0, 0]),
                 21 => {
                     let wa = (a % 16) as u32;
                     let wb = (b % 16) as u32;
-                    ir::Insn::new(ir::Op::Concat2, [r(a), r(b), wa, r(c), wb])
+                    ir::Insn::new(ir::Op::Concat2, [r(a), r(b), wa, r(c), wb, 0, 0])
                 }
-                22 => ir::Insn::new(ir::Op::Mask, [r(a), mask_of((c % 32) as u32), 0, 0, 0]),
-                23 => ir::Insn::new(ir::Op::Range, [r(a), r(b), (c % 24) as u32, 0xFF, 0]),
-                24 => ir::Insn::new(ir::Op::Store, [(c % 4) as u32, r(a), u32::MAX, 0, 0]),
+                22 => ir::Insn::new(ir::Op::Mask, [r(a), mask_of((c % 32) as u32), 0, 0, 0, 0, 0]),
+                23 => ir::Insn::new(ir::Op::Range, [r(a), r(b), (c % 24) as u32, 0xFF, 0, 0, 0]),
+                24 => ir::Insn::new(ir::Op::Store, [(c % 4) as u32, r(a), u32::MAX, 0, 0, 0, 0]),
                 _ => ir::Insn::new(
                     ir::Op::SigRange,
-                    [r(a), (b % 4) as u32, (c % 20) as u32, 0xFF, 0],
+                    [r(a), (b % 4) as u32, (c % 20) as u32, 0xFF, 0, 0, 0],
                 ),
             };
             insns.push(insn);
         }
-        insns.push(ir::Insn::new(ir::Op::Halt, [0; 5]));
+        insns.push(ir::Insn::new(ir::Op::Halt, [0; 7]));
         let len = insns.len() as u32;
         let mut program = ir::Program {
             insns,
@@ -525,10 +525,10 @@ fn kernel_matches_reference_on_random_programs() {
 #[test]
 fn fault_status_and_cycles_persist_across_chunks() {
     let insns = vec![
-        ir::Insn::new(ir::Op::Const, [0, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [1, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Div, [2, 0, 1, u32::MAX, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [1, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Div, [2, 0, 1, u32::MAX, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let mut program = ir::Program {
         insns,
@@ -599,7 +599,7 @@ fn multi_lane_signals_are_compared_individually_against_cpu_oracle() {
     let program = direct_program(
         vec![ir::Signal::new(8, false)],
         0,
-        vec![ir::Insn::new(ir::Op::Halt, [0; 5])],
+        vec![ir::Insn::new(ir::Op::Halt, [0; 7])],
         Vec::new(),
     );
     let inits = vec![vec![0x11u32], vec![0x22u32], vec![0x33u32]];
@@ -646,40 +646,40 @@ fn wide_feature_program(width: u32) -> (ir::Program, Vec<u32>) {
     let rw = ir::words_for(width);
     let mut insns: Vec<ir::Insn> = Vec::new();
     // Narrow seed register for the replication op.
-    insns.push(ir::Insn::new(ir::Op::Const, [0, 0xA5, 0, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WLoadSig, [0, 0, 0, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WLoadSig, [1, 1, 0, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WConst, [2, 0, rw, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WXor, [3, 0, 2, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WAnd, [4, 0, 1, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WOr, [5, 4, 3, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WNot, [0, 5, width, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WCopy, [1, 3, 0, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WSigRange, [2, 0, 0, width, 0]));
-    insns.push(ir::Insn::new(ir::Op::WRepl, [5, 0, 1, width, 0]));
-    insns.push(ir::Insn::new(ir::Op::WStore, [2, 5, 0, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WStoreNba, [3, 1, 0, width, 0]));
-    insns.push(ir::Insn::new(ir::Op::WRedOr, [0, 3, 0, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WRedAnd, [1, 4, width, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WRangeFromW, [2, 3, 0, u32::MAX, 0]));
-    insns.push(ir::Insn::new(ir::Op::WBitFromW, [3, 3, width - 1, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WFromN, [4, 0, 0, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::NFromW, [4, u32::MAX, 0, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WRangeStore, [2, 0, 2, width, 0]));
+    insns.push(ir::Insn::new(ir::Op::Const, [0, 0xA5, 0, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WLoadSig, [0, 0, 0, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WLoadSig, [1, 1, 0, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WConst, [2, 0, rw, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WXor, [3, 0, 2, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WAnd, [4, 0, 1, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WOr, [5, 4, 3, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WNot, [0, 5, width, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WCopy, [1, 3, 0, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WSigRange, [2, 0, 0, width, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WRepl, [5, 0, 1, width, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WStore, [2, 5, 0, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WStoreNba, [3, 1, 0, width, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WRedOr, [0, 3, 0, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WRedAnd, [1, 4, width, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WRangeFromW, [2, 3, 0, u32::MAX, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WBitFromW, [3, 3, width - 1, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WFromN, [4, 0, 0, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::NFromW, [4, u32::MAX, 0, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WRangeStore, [2, 0, 2, width, 0, 0, 0]));
     // Wide concat chain: wide part, narrow part, wide part, then store to sig 3.
     let cw0 = width / 3;
     let cw1: u32 = 8;
     let cw2 = width - cw0 - cw1;
-    insns.push(ir::Insn::new(ir::Op::WConcatPart, [5, 0, cw0, 1, 1]));
-    insns.push(ir::Insn::new(ir::Op::WConcatPart, [5, 1, cw1, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WConcatPart, [5, 3, cw2, 1, 0]));
-    insns.push(ir::Insn::new(ir::Op::WCopy, [4, 5, 0, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WMask, [5, 0, width, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::WSel, [4, 1, 3, 5, 0]));
-    insns.push(ir::Insn::new(ir::Op::WRangeStoreNba, [3, 0, 5, width, 0]));
-    insns.push(ir::Insn::new(ir::Op::WStore, [3, 5, 0, 0, 0]));
-    insns.push(ir::Insn::new(ir::Op::Halt, [0; 5]));
+    insns.push(ir::Insn::new(ir::Op::WConcatPart, [5, 0, cw0, 1, 1, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WConcatPart, [5, 1, cw1, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WConcatPart, [5, 3, cw2, 1, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WCopy, [4, 5, 0, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WMask, [5, 0, width, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WSel, [4, 1, 3, 5, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WRangeStoreNba, [3, 0, 5, width, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::WStore, [3, 5, 0, 0, 0, 0, 0]));
+    insns.push(ir::Insn::new(ir::Op::Halt, [0; 7]));
 
     let signals = vec![
         ir::Signal::new(width, false),
@@ -779,15 +779,15 @@ fn wide_signals_match_kernel_across_widths() {
 
 fn wide64_store_program(op: ir::Op, a: u64, b: u64) -> (ir::Program, Vec<u32>) {
     let insns = vec![
-        ir::Insn::new(ir::Op::WLoadSig, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WLoadSig, [1, 1, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WLoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WLoadSig, [1, 1, 0, 0, 0, 0, 0]),
         match op {
-            ir::Op::WSub64 => ir::Insn::new(ir::Op::WSub64, [2, 0, 1, 64, 0]),
-            ir::Op::WNeg64 => ir::Insn::new(ir::Op::WNeg64, [2, 0, 64, 0, 0]),
-            _ => ir::Insn::new(ir::Op::WAdd64, [2, 0, 1, 64, 0]),
+            ir::Op::WSub64 => ir::Insn::new(ir::Op::WSub64, [2, 0, 1, 64, 0, 0, 0]),
+            ir::Op::WNeg64 => ir::Insn::new(ir::Op::WNeg64, [2, 0, 64, 0, 0, 0, 0]),
+            _ => ir::Insn::new(ir::Op::WAdd64, [2, 0, 1, 64, 0, 0, 0]),
         },
-        ir::Insn::new(ir::Op::WStore, [2, 2, 64, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::WStore, [2, 2, 64, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let mut program = direct_program(
         vec![
@@ -851,11 +851,11 @@ fn wide64_compare_program(
         u32::MAX
     };
     let insns = vec![
-        ir::Insn::new(ir::Op::WLoadSig, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WLoadSig, [1, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WCmp64, [2, 0, 1, kind, flags]),
-        ir::Insn::new(ir::Op::Store, [2, 2, 1, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::WLoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WLoadSig, [1, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WCmp64, [2, 0, 1, kind, flags, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [2, 2, 1, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let mut program = direct_program(
         vec![
@@ -907,10 +907,10 @@ fn wide64_compare_and_sign_extension_match_oracle() {
     }
 
     let insns = vec![
-        ir::Insn::new(ir::Op::Const, [0, 0x8000_0000, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WFromN, [0, 32, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WStore, [0, 0, 64, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 0x8000_0000, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WFromN, [0, 32, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WStore, [0, 0, 64, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let mut program = direct_program(vec![ir::Signal::new(64, true)], 1, insns, Vec::new());
     program.reg_words = 2;
@@ -935,11 +935,11 @@ fn wide_random_programs_match_reference_on_both_kernels() {
         let rw = ir::words_for(width);
         for case in 0..12 {
             let mut insns: Vec<ir::Insn> = Vec::new();
-            insns.push(ir::Insn::new(ir::Op::Const, [0, 0xA5, 0, 0, 0]));
+            insns.push(ir::Insn::new(ir::Op::Const, [0, 0xA5, 0, 0, 0, 0, 0]));
             // Narrow amount register for the wide arithmetic shift; the range
             // crosses `width` so both the sign-fill and saturated cases run.
             let amt = (next(&mut seed) % (width as u64 + 8)) as u32;
-            insns.push(ir::Insn::new(ir::Op::Const, [1, amt, 0, 0, 0]));
+            insns.push(ir::Insn::new(ir::Op::Const, [1, amt, 0, 0, 0, 0, 0]));
             let n_insns = 18u32;
             let mut nba = 0u32;
             for _ in 0..n_insns {
@@ -949,34 +949,34 @@ fn wide_random_programs_match_reference_on_both_kernels() {
                 let b = next(&mut seed);
                 let c = next(&mut seed);
                 let insn = match op {
-                    0 => ir::Insn::new(ir::Op::WLoadSig, [r(a), (c % 2) as u32, 0, 0, 0]),
-                    1 => ir::Insn::new(ir::Op::WConst, [r(a), 0, rw, 0, 0]),
-                    2 => ir::Insn::new(ir::Op::WXor, [r(a), r(b), r(c), 0, 0]),
-                    3 => ir::Insn::new(ir::Op::WAnd, [r(a), r(b), r(c), 0, 0]),
-                    4 => ir::Insn::new(ir::Op::WOr, [r(a), r(b), r(c), 0, 0]),
-                    5 => ir::Insn::new(ir::Op::WNot, [r(a), r(b), width, 0, 0]),
-                    6 => ir::Insn::new(ir::Op::WCopy, [r(a), r(b), 0, 0, 0]),
-                    7 => ir::Insn::new(ir::Op::WRepl, [r(a), 0, 1, width, 0]),
-                    8 => ir::Insn::new(ir::Op::WSigRange, [r(a), (b % 2) as u32, 0, width, 0]),
-                    9 => ir::Insn::new(ir::Op::WStore, [2, r(a), 0, 0, 0]),
+                    0 => ir::Insn::new(ir::Op::WLoadSig, [r(a), (c % 2) as u32, 0, 0, 0, 0, 0]),
+                    1 => ir::Insn::new(ir::Op::WConst, [r(a), 0, rw, 0, 0, 0, 0]),
+                    2 => ir::Insn::new(ir::Op::WXor, [r(a), r(b), r(c), 0, 0, 0, 0]),
+                    3 => ir::Insn::new(ir::Op::WAnd, [r(a), r(b), r(c), 0, 0, 0, 0]),
+                    4 => ir::Insn::new(ir::Op::WOr, [r(a), r(b), r(c), 0, 0, 0, 0]),
+                    5 => ir::Insn::new(ir::Op::WNot, [r(a), r(b), width, 0, 0, 0, 0]),
+                    6 => ir::Insn::new(ir::Op::WCopy, [r(a), r(b), 0, 0, 0, 0, 0]),
+                    7 => ir::Insn::new(ir::Op::WRepl, [r(a), 0, 1, width, 0, 0, 0]),
+                    8 => ir::Insn::new(ir::Op::WSigRange, [r(a), (b % 2) as u32, 0, width, 0, 0, 0]),
+                    9 => ir::Insn::new(ir::Op::WStore, [2, r(a), 0, 0, 0, 0, 0]),
                     10 => {
                         nba += 1;
-                        ir::Insn::new(ir::Op::WStoreNba, [2, r(a), 0, width, 0])
+                        ir::Insn::new(ir::Op::WStoreNba, [2, r(a), 0, width, 0, 0, 0])
                     }
-                    11 => ir::Insn::new(ir::Op::WRedOr, [r(a), r(b), 0, 0, 0]),
-                    12 => ir::Insn::new(ir::Op::WRedAnd, [r(a), r(b), width, 0, 0]),
-                    13 => ir::Insn::new(ir::Op::WRangeFromW, [r(a), r(b), 0, u32::MAX, 0]),
+                    11 => ir::Insn::new(ir::Op::WRedOr, [r(a), r(b), 0, 0, 0, 0, 0]),
+                    12 => ir::Insn::new(ir::Op::WRedAnd, [r(a), r(b), width, 0, 0, 0, 0]),
+                    13 => ir::Insn::new(ir::Op::WRangeFromW, [r(a), r(b), 0, u32::MAX, 0, 0, 0]),
                     14 => ir::Insn::new(
                         ir::Op::WRange,
-                        [r(a), r(b), (b % width as u64) as u32, width, 0],
+                        [r(a), r(b), (b % width as u64) as u32, width, 0, 0, 0],
                     ),
-                    15 => ir::Insn::new(ir::Op::WAShr, [r(a), r(b), 1, width, 0]),
+                    15 => ir::Insn::new(ir::Op::WAShr, [r(a), r(b), 1, width, 0, 0, 0]),
                     16 => {
                         let lo = (b % width as u64) as u32;
                         let hi = (lo + 1 + (c % 32) as u32).min(width - 1);
                         ir::Insn::new(
                             ir::Op::RangeFillW,
-                            [(c % 2) as u32, hi, lo, (c & 1) as u32, 0],
+                            [(c % 2) as u32, hi, lo, (c & 1) as u32, 0, 0, 0],
                         )
                     }
                     17 => {
@@ -985,20 +985,20 @@ fn wide_random_programs_match_reference_on_both_kernels() {
                         let hi = (lo + 1 + (c % 32) as u32).min(width - 1);
                         ir::Insn::new(
                             ir::Op::RangeFillNbaW,
-                            [(c % 2) as u32, hi, lo, (c & 1) as u32, 0],
+                            [(c % 2) as u32, hi, lo, (c & 1) as u32, 0, 0, 0],
                         )
                     }
                     _ => ir::Insn::new(
                         ir::Op::WBitFromW,
-                        [r(a), r(b), (c % width as u64) as u32, 0, 0],
+                        [r(a), r(b), (c % width as u64) as u32, 0, 0, 0, 0],
                     ),
                 };
                 insns.push(insn);
             }
             // Guarantee the output signal is written at least once.
-            insns.push(ir::Insn::new(ir::Op::WLoadSig, [5, 0, 0, 0, 0]));
-            insns.push(ir::Insn::new(ir::Op::WStore, [2, 5, 0, 0, 0]));
-            insns.push(ir::Insn::new(ir::Op::Halt, [0; 5]));
+            insns.push(ir::Insn::new(ir::Op::WLoadSig, [5, 0, 0, 0, 0, 0, 0]));
+            insns.push(ir::Insn::new(ir::Op::WStore, [2, 5, 0, 0, 0, 0, 0]));
+            insns.push(ir::Insn::new(ir::Op::Halt, [0; 7]));
 
             let signals = vec![
                 ir::Signal::new(width, false),
@@ -1119,9 +1119,9 @@ fn wide_range_fill_matches_reference_on_both_kernels() {
 
     // Blocking fills: bit=1 over [20, 90] on signal 0; zero fill of signal 1.
     let insns = vec![
-        ir::Insn::new(ir::Op::RangeFillW, [0, 90, 20, 1, 0]),
-        ir::Insn::new(ir::Op::RangeFillW, [1, 127, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::RangeFillW, [0, 90, 20, 1, 0, 0, 0]),
+        ir::Insn::new(ir::Op::RangeFillW, [1, 127, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = make(insns, 0);
     let init = direct_init(&program, 0x5A5A);
@@ -1129,10 +1129,10 @@ fn wide_range_fill_matches_reference_on_both_kernels() {
 
     // NBA fills: two entries merged onto signal 0, one onto signal 1.
     let insns = vec![
-        ir::Insn::new(ir::Op::RangeFillNbaW, [0, 127, 100, 1, 0]),
-        ir::Insn::new(ir::Op::RangeFillNbaW, [0, 60, 40, 0, 0]),
-        ir::Insn::new(ir::Op::RangeFillNbaW, [1, 70, 8, 1, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::RangeFillNbaW, [0, 127, 100, 1, 0, 0, 0]),
+        ir::Insn::new(ir::Op::RangeFillNbaW, [0, 60, 40, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::RangeFillNbaW, [1, 70, 8, 1, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = make(insns, 3);
     let init = direct_init(&program, 0xA55A);
@@ -2150,10 +2150,10 @@ fn direct_four_state_packed_program(
 fn two_state_program_flag_stride_and_hash_unchanged() {
     let signals = vec![ir::Signal::new(8, false), ir::Signal::new(8, false)];
     let insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Store, [1, 0, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [1, 0, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let p1 = direct_program(signals.clone(), 2, insns.clone(), Vec::new());
     let p2 = direct_program(signals, 2, insns, Vec::new());
@@ -2174,9 +2174,9 @@ fn four_state_private_runs_without_packed_ram() {
     device();
     let signals = vec![ir::Signal::new(8, false), ir::Signal::new(8, false)];
     let insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Store, [1, 0, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [1, 0, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_four_state_program(signals, 2, insns, vec![0xFF, 0]);
     let init = direct_init(&program, 1);
@@ -2262,11 +2262,11 @@ fn oracle_binary_program(
         0
     };
     let insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0]),
-        ir::Insn::new(op, [2, 0, 1, mask_f, 0]),
-        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(op, [2, 0, 1, mask_f, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_four_state_program(signals, 3, insns, vec![a_xz, b_xz, 0]);
     (program, vec![a_val, b_val, 0])
@@ -2288,11 +2288,11 @@ fn oracle_shift_program(
         ir::Signal::new(8, false),
     ];
     let insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0]),
-        ir::Insn::new(op, [2, 0, 1, width, mask]),
-        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(op, [2, 0, 1, width, mask, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_four_state_program(signals, 3, insns, vec![a_x, b_x, 0]);
     (program, vec![a_val, b_val, 0])
@@ -2307,10 +2307,10 @@ fn oracle_reduction_program(
 ) -> (ir::Program, Vec<u32>) {
     let signals = vec![ir::Signal::new(8, false), ir::Signal::new(8, false)];
     let insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-        ir::Insn::new(op, [1, 0, and_mask, 0, 0]),
-        ir::Insn::new(ir::Op::Store, [1, 1, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(op, [1, 0, and_mask, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [1, 1, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_four_state_program(signals, 2, insns, vec![xz, 0]);
     (program, vec![val, 0])
@@ -2329,11 +2329,11 @@ fn oracle_concat_program(
         ir::Signal::new(8, false),
     ];
     let insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Concat2, [2, 0, 4, 1, 4]),
-        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Concat2, [2, 0, 4, 1, 4, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_four_state_program(signals, 3, insns, vec![hi_xz, lo_xz, 0]);
     (program, vec![hi_val, lo_val, 0])
@@ -2385,10 +2385,10 @@ fn oracle_not_preserves_source_mask() {
         ir::Signal::new(8, false),
     ];
     let insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Not, [2, 0, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Not, [2, 0, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_four_state_program(signals, 3, insns, vec![0xFF, 0, 0]);
     let run = refcpu::run_lane(&program, &[0, 0, 0], 1);
@@ -2467,10 +2467,10 @@ fn four_state_memory_kernel_matches_oracle_narrow_subset() {
         ir::Signal::new(8, false),
     ];
     let not_insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Not, [2, 0, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Not, [2, 0, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let not_program = direct_four_state_program(not_signals, 3, not_insns, vec![0xFF, 0, 0]);
     assert_four_state_memory_matches(&not_program, &[0, 0, 0], "Not mask preservation");
@@ -2483,12 +2483,12 @@ fn four_state_memory_kernel_matches_oracle_narrow_subset() {
         ir::Signal::new(8, false),
     ];
     let sel_insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [2, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Sel, [3, 0, 2, 1, 0xFF]),
-        ir::Insn::new(ir::Op::Store, [3, 3, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [2, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Sel, [3, 0, 2, 1, 0xFF, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [3, 3, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let sel_program = direct_four_state_program(sel_signals, 4, sel_insns, vec![1, 0, 0, 0]);
     assert_four_state_memory_matches(&sel_program, &[0, 0, 0, 0], "unknown-condition Sel");
@@ -2500,11 +2500,11 @@ fn four_state_memory_kernel_matches_oracle_narrow_subset() {
         ir::Signal::new(8, false),
     ];
     let nba_insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Or, [2, 0, 1, 0, 0]),
-        ir::Insn::new(ir::Op::StoreNba, [2, 2, 0, 0xFF, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Or, [2, 0, 1, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::StoreNba, [2, 2, 0, 0xFF, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let mut nba_program =
         direct_four_state_program(nba_signals.clone(), 3, nba_insns, vec![0xFF, 0, 0]);
@@ -2521,12 +2521,12 @@ fn four_state_memory_kernel_matches_oracle_narrow_subset() {
         ir::Signal::new(8, false),
     ];
     let range_nba_insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Or, [2, 0, 1, 0, 0]),
-        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::RangeStoreNba, [3, 7, 0, 2, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Or, [2, 0, 1, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::RangeStoreNba, [3, 7, 0, 2, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let mut range_nba_program =
         direct_four_state_program(range_nba_signals, 3, range_nba_insns, vec![0xFF, 0, 0, 0]);
@@ -2548,16 +2548,16 @@ fn four_state_element_masks_match_memory_kernel() {
     let signals = vec![ir::Signal::new(8, false); 6];
     let elem_words = vec![0u32, 0, 3, 0xFF, ir::ELEM_PACKED_FLAG, 0, 1, 0xFF];
     let insns = vec![
-        ir::Insn::new(ir::Op::Const, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::ElemLoad, [0, 0, 3, 8, 0]),
-        ir::Insn::new(ir::Op::Store, [5, 3, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::ElemLoad, [4, 0, 2, 8, 0]),
-        ir::Insn::new(ir::Op::ElemStore, [4, 0, 2, 8, 0]),
-        ir::Insn::new(ir::Op::ElemStoreNba, [4, 0, 1, 8, 0]),
-        ir::Insn::new(ir::Op::ElemStoreNbaFromSig, [4, 0, 1, 3, 8]),
-        ir::Insn::new(ir::Op::NbaFromElem, [4, 5, 4, 8, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemLoad, [0, 0, 3, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [5, 3, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemLoad, [4, 0, 2, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemStore, [4, 0, 2, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemStoreNba, [4, 0, 1, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemStoreNbaFromSig, [4, 0, 1, 3, 8, 0, 0]),
+        ir::Insn::new(ir::Op::NbaFromElem, [4, 5, 4, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_four_state_packed_program(
         signals,
@@ -2598,10 +2598,10 @@ fn four_state_dynamic_element_index_masks_match_memory_kernel() {
     device();
 
     let load = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::ElemLoad, [0, 0, 3, 8, 0]),
-        ir::Insn::new(ir::Op::Store, [2, 3, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemLoad, [0, 0, 3, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [2, 3, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let load_program = four_state_packed_elem_index_program(load, 4);
     let load_reference = refcpu::run_lane(&load_program, &[0; 3], 2);
@@ -2610,24 +2610,24 @@ fn four_state_dynamic_element_index_masks_match_memory_kernel() {
     assert_four_state_memory_matches(&load_program, &[0; 3], "unknown index ElemLoad");
 
     let store = vec![
-        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0]),
-        ir::Insn::new(ir::Op::ElemStore, [0, 0, 1, 8, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemStore, [0, 0, 1, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let store_program = four_state_packed_elem_index_program(store, 2);
     assert_four_state_memory_matches(&store_program, &[0; 3], "unknown index ElemStore");
 
     let store_nba = vec![
-        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0]),
-        ir::Insn::new(ir::Op::ElemStoreNba, [0, 0, 1, 8, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemStoreNba, [0, 0, 1, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let store_nba_program = four_state_packed_elem_index_program(store_nba, 2);
     assert_four_state_memory_matches(&store_nba_program, &[0; 3], "unknown index ElemStoreNba");
 
     let store_from_sig = vec![
-        ir::Insn::new(ir::Op::ElemStoreNbaFromSig, [0, 0, 1, 2, 8]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::ElemStoreNbaFromSig, [0, 0, 1, 2, 8, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let store_from_sig_program = four_state_packed_elem_index_program(store_from_sig, 3);
     assert_four_state_memory_matches(
@@ -2637,8 +2637,8 @@ fn four_state_dynamic_element_index_masks_match_memory_kernel() {
     );
 
     let nba_from_elem = vec![
-        ir::Insn::new(ir::Op::NbaFromElem, [0, 2, 0, 8, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::NbaFromElem, [0, 2, 0, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let nba_program = four_state_packed_elem_index_program(nba_from_elem, 1);
     assert_four_state_memory_matches(&nba_program, &[0; 3], "unknown index NbaFromElem");
@@ -2655,32 +2655,32 @@ fn four_state_dynamic_select_masks_match_memory_kernel() {
     ];
 
     let bitdyn_insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::BitDyn, [2, 1, 0, 8, 0]),
-        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::BitDyn, [2, 1, 0, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let bitdyn_program =
         direct_four_state_program(signals.clone(), 3, bitdyn_insns, vec![0, 0xFF, 0]);
     assert_four_state_memory_matches(&bitdyn_program, &[0; 3], "unknown index BitDyn");
 
     let range_insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::RangeSelW, [2, 1, 0, 4, 0]),
-        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::RangeSelW, [2, 1, 0, 4, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let range_program =
         direct_four_state_program(signals.clone(), 3, range_insns, vec![0, 0xFF, 0]);
     assert_four_state_memory_matches(&range_program, &[0; 3], "unknown index RangeSelW");
 
     let sig_range_insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::SigRangeDyn, [2, 0, 0, 4, 8]),
-        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::SigRangeDyn, [2, 0, 0, 4, 8, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let sig_range_program =
         direct_four_state_program(signals.clone(), 3, sig_range_insns, vec![0, 0xFF, 0]);
@@ -2689,11 +2689,11 @@ fn four_state_dynamic_select_masks_match_memory_kernel() {
     // A known index only propagates the selected source unknown bits, rather
     // than poisoning the whole destination field.
     let known_insns = vec![
-        ir::Insn::new(ir::Op::Const, [0, 3, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::BitDyn, [2, 1, 0, 8, 0]),
-        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 3, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::BitDyn, [2, 1, 0, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let known_program =
         direct_four_state_program(signals.clone(), 3, known_insns, vec![0x08, 0, 0]);
@@ -2703,11 +2703,11 @@ fn four_state_dynamic_select_masks_match_memory_kernel() {
     assert_four_state_memory_matches(&known_program, &[0; 3], "known index BitDyn source mask");
 
     let range_known_insns = vec![
-        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::RangeSelW, [2, 1, 0, 4, 0]),
-        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::RangeSelW, [2, 1, 0, 4, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let range_known_program =
         direct_four_state_program(signals.clone(), 3, range_known_insns, vec![0x0C, 0, 0]);
@@ -2724,10 +2724,10 @@ fn four_state_dynamic_select_masks_match_memory_kernel() {
     );
 
     let sig_range_known_insns = vec![
-        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::SigRangeDyn, [2, 0, 0, 4, 8]),
-        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::SigRangeDyn, [2, 0, 0, 4, 8, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let sig_range_known_program =
         direct_four_state_program(signals, 3, sig_range_known_insns, vec![0x0C, 0, 0]);
@@ -2759,10 +2759,10 @@ fn four_state_dynamic_store_masks_match_memory_kernel() {
     // An unknown index skips the whole store, leaving the target signal's
     // value and unknown-mask plane untouched (it must not poison the target).
     let unknown_bit_insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::BitStoreDyn, [0, 1, 0, 8, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::BitStoreDyn, [0, 1, 0, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let unknown_bit_program =
         direct_four_state_program(signals.clone(), 2, unknown_bit_insns, vec![0x10, 0xFF, 0]);
@@ -2775,10 +2775,10 @@ fn four_state_dynamic_store_masks_match_memory_kernel() {
     assert_four_state_memory_matches(&unknown_bit_program, &[0; 3], "unknown index BitStoreDyn");
 
     let unknown_range_insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::RangeStoreDyn, [0, 1, 0, 4, 8]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::RangeStoreDyn, [0, 1, 0, 4, 8, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let unknown_range_program =
         direct_four_state_program(signals.clone(), 2, unknown_range_insns, vec![0x10, 0xFF, 0]);
@@ -2797,10 +2797,10 @@ fn four_state_dynamic_store_masks_match_memory_kernel() {
     );
 
     let unknown_nba_insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::RangeStoreNbaDyn, [0, 1, 0, 4, 8]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::RangeStoreNbaDyn, [0, 1, 0, 4, 8, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let mut unknown_nba_program =
         direct_four_state_program(signals.clone(), 2, unknown_nba_insns, vec![0x10, 0xFF, 0]);
@@ -2824,10 +2824,10 @@ fn four_state_dynamic_store_masks_match_memory_kernel() {
     // A known index copies only the selected source unknown bits into the
     // target field; the source register's other bits stay outside the slice.
     let known_bit_insns = vec![
-        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::BitStoreDyn, [0, 0, 1, 8, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::BitStoreDyn, [0, 0, 1, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let known_bit_program =
         direct_four_state_program(signals.clone(), 2, known_bit_insns, vec![0, 0, 0x01]);
@@ -2844,10 +2844,10 @@ fn four_state_dynamic_store_masks_match_memory_kernel() {
     );
 
     let known_range_insns = vec![
-        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::RangeStoreDyn, [0, 0, 1, 4, 8]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::RangeStoreDyn, [0, 0, 1, 4, 8, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let known_range_program =
         direct_four_state_program(signals.clone(), 2, known_range_insns, vec![0, 0, 0x0F]);
@@ -2864,10 +2864,10 @@ fn four_state_dynamic_store_masks_match_memory_kernel() {
     );
 
     let known_nba_insns = vec![
-        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::RangeStoreNbaDyn, [0, 0, 1, 4, 8]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::RangeStoreNbaDyn, [0, 0, 1, 4, 8, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let mut known_nba_program =
         direct_four_state_program(signals, 2, known_nba_insns, vec![0, 0, 0x0F]);
@@ -2905,21 +2905,21 @@ fn oracle_logical_program(
     let (insns, num_regs) = if op == ir::Op::LogNot {
         (
             vec![
-                ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-                ir::Insn::new(ir::Op::LogNot, [1, 0, 0, 0, 0]),
-                ir::Insn::new(ir::Op::Store, [2, 1, 0xFF, 0, 0]),
-                ir::Insn::new(ir::Op::Halt, [0; 5]),
+                ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::LogNot, [1, 0, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::Store, [2, 1, 0xFF, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::Halt, [0; 7]),
             ],
             2,
         )
     } else {
         (
             vec![
-                ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-                ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0]),
-                ir::Insn::new(op, [2, 0, 1, 0, 0]),
-                ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0]),
-                ir::Insn::new(ir::Op::Halt, [0; 5]),
+                ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0, 0, 0]),
+                ir::Insn::new(op, [2, 0, 1, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::Store, [2, 2, 0xFF, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::Halt, [0; 7]),
             ],
             3,
         )
@@ -2967,14 +2967,14 @@ fn oracle_wide_signal_field_program(
     let signals = vec![ir::Signal::new(64, false); 3];
     let insns = match op {
         ir::Op::SigBitWide => vec![
-            ir::Insn::new(ir::Op::SigBitWide, [1, 0, index, 0, 0]),
-            ir::Insn::new(ir::Op::Store, [2, 1, 0xFF, 0, 0]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::SigBitWide, [1, 0, index, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [2, 1, 0xFF, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ],
         ir::Op::SigRangeWide => vec![
-            ir::Insn::new(ir::Op::SigRangeWide, [1, 0, index, mask, 64]),
-            ir::Insn::new(ir::Op::Store, [2, 1, 0xFF, 0, 0]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::SigRangeWide, [1, 0, index, mask, 64, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [2, 1, 0xFF, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ],
         other => panic!("unsupported wide field opcode {other:?}"),
     };
@@ -2989,10 +2989,10 @@ fn oracle_wide_signal_field_program(
 /// outside the assigned slice retain the target's initial unknown mask.
 fn oracle_wide_dynamic_nba_program() -> (ir::Program, Vec<u32>) {
     let insns = vec![
-        ir::Insn::new(ir::Op::SigRangeWide, [0, 0, 32, 1, 64]),
-        ir::Insn::new(ir::Op::Const, [1, 32, 0, 0, 0]),
-        ir::Insn::new(ir::Op::RangeStoreNbaDyn, [2, 1, 0, 16, 64]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::SigRangeWide, [0, 0, 32, 1, 64, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [1, 32, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::RangeStoreNbaDyn, [2, 1, 0, 16, 64, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     // Signal 0 high word carries one unknown bit; signal 2 high word starts
     // with unknown bits only outside the assigned 16-bit slice.
@@ -3021,26 +3021,26 @@ fn oracle_field_program(
     ];
     let insns = match op {
         ir::Op::Bit => vec![
-            ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Bit, [1, 0, index, 0, 0]),
-            ir::Insn::new(ir::Op::Store, [2, 1, 0xFF, 0, 0]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Bit, [1, 0, index, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [2, 1, 0xFF, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ],
         ir::Op::Range => vec![
-            ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Range, [1, 0, index, mask, 0]),
-            ir::Insn::new(ir::Op::Store, [2, 1, 0xFF, 0, 0]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Range, [1, 0, index, mask, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [2, 1, 0xFF, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ],
         ir::Op::SigBit => vec![
-            ir::Insn::new(ir::Op::SigBit, [1, 0, index, 0, 0]),
-            ir::Insn::new(ir::Op::Store, [2, 1, 0xFF, 0, 0]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::SigBit, [1, 0, index, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [2, 1, 0xFF, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ],
         ir::Op::SigRange => vec![
-            ir::Insn::new(ir::Op::SigRange, [1, 0, index, mask, 0]),
-            ir::Insn::new(ir::Op::Store, [2, 1, 0xFF, 0, 0]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::SigRange, [1, 0, index, mask, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [2, 1, 0xFF, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ],
         other => panic!("unsupported field opcode {other:?}"),
     };
@@ -3191,17 +3191,17 @@ fn oracle_wide_static_store_mask_case(
     };
     let store_fields = match case {
         WideStaticStoreCase::WideSource => {
-            insns.push(ir::Insn::new(ir::Op::WLoadSig, [0, 0, 0, 0, 0]));
-            [1, 0, 0, 64, 0]
+            insns.push(ir::Insn::new(ir::Op::WLoadSig, [0, 0, 0, 0, 0, 0, 0]));
+            [1, 0, 0, 64, 0, 0, 0]
         }
         WideStaticStoreCase::NarrowSource => {
-            insns.push(ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]));
-            [1, 15, 0, 0, 0xFFFF]
+            insns.push(ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]));
+            [1, 15, 0, 0, 0xFFFF, 0, 0]
         }
-        WideStaticStoreCase::ConstantFill => [1, 47, 16, 1, 0],
+        WideStaticStoreCase::ConstantFill => [1, 47, 16, 1, 0, 0, 0],
     };
     insns.push(ir::Insn::new(store_op, store_fields));
-    insns.push(ir::Insn::new(ir::Op::Halt, [0; 5]));
+    insns.push(ir::Insn::new(ir::Op::Halt, [0; 7]));
 
     let mut sig_xz = vec![0u32; 3 * ir::words_for(width) as usize];
     let expected = match case {
@@ -3268,9 +3268,9 @@ fn oracle_static_narrow_range_store_mask_case(nba: bool) -> (ir::Program, u32) {
         ir::Op::RangeStore
     };
     let insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0]),
-        ir::Insn::new(op, [1, 3, 0, 0, 0x0F]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(op, [1, 3, 0, 0, 0x0F, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let mut program = direct_four_state_program(signals, 2, insns, vec![0x0C, 0xFF, 0]);
     if nba {
@@ -3420,19 +3420,19 @@ fn four_state_wide_register_masks_match_memory_kernel() {
     let width = 65u32;
     // r0 is the narrow replication seed; r1..r8 hold the wide-bank chain.
     let insns = vec![
-        ir::Insn::new(ir::Op::Const, [0, 0xA5, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WLoadSig, [1, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WLoadSig, [2, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WXor, [3, 1, 2, 0, 0]),
-        ir::Insn::new(ir::Op::WAnd, [4, 1, 3, 0, 0]),
-        ir::Insn::new(ir::Op::WOr, [5, 4, 2, 0, 0]),
-        ir::Insn::new(ir::Op::WNot, [6, 5, width, 0, 0]),
-        ir::Insn::new(ir::Op::WCopy, [7, 6, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WSigRange, [8, 0, 0, width, 0]),
-        ir::Insn::new(ir::Op::WRepl, [4, 0, 8, width, 0]),
-        ir::Insn::new(ir::Op::WStore, [2, 7, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WRangeStore, [2, 0, 8, width, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 0xA5, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WLoadSig, [1, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WLoadSig, [2, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WXor, [3, 1, 2, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WAnd, [4, 1, 3, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WOr, [5, 4, 2, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WNot, [6, 5, width, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WCopy, [7, 6, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WSigRange, [8, 0, 0, width, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WRepl, [4, 0, 8, width, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WStore, [2, 7, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WRangeStore, [2, 0, 8, width, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     // Two-word-per-signal seed masks: sig 0 and sig 1 carry distinct unknown
     // bands; the result signal starts known.
@@ -3448,12 +3448,12 @@ fn four_state_wide_select_unknown_condition_matches_reference() {
     let width = 33u32;
     let words = ir::words_for(width);
     let insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [2, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WLoadSig, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WLoadSig, [1, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WSel, [3, 2, 0, 1, 0]),
-        ir::Insn::new(ir::Op::WStore, [2, 3, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [2, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WLoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WLoadSig, [1, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WSel, [3, 2, 0, 1, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WStore, [2, 3, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let sig_xz: Vec<u32> = (0..3 * words as usize)
         .map(|i| if i == 2 * words as usize { 1 } else { 0 })
@@ -3481,10 +3481,10 @@ fn four_state_wide_reduction_masks_match_memory_kernel() {
 
     let make = |op: ir::Op, value: &[u32], xz: &[u32], label: &str| {
         let insns = vec![
-            ir::Insn::new(ir::Op::WLoadSig, [1, 0, 0, 0, 0]),
-            ir::Insn::new(op, [2, 1, width, 0, 0]),
-            ir::Insn::new(ir::Op::Store, [2, 2, u32::MAX, 0, 0]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::WLoadSig, [1, 0, 0, 0, 0, 0, 0]),
+            ir::Insn::new(op, [2, 1, width, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [2, 2, u32::MAX, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ];
         let sig_xz: Vec<u32> = (0..3 * words as usize)
             .map(|i| if i < words as usize { xz[i] } else { 0 })
@@ -3534,11 +3534,11 @@ fn four_state_wide_ashr_masks_match_memory_kernel() {
 
     let make = |amount: u32, amount_xz: u32, source: &[u32], source_xz: &[u32], label: &str| {
         let insns = vec![
-            ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0]),
-            ir::Insn::new(ir::Op::WLoadSig, [2, 0, 0, 0, 0]),
-            ir::Insn::new(ir::Op::WAShr, [3, 2, 1, width, 0]),
-            ir::Insn::new(ir::Op::WStore, [2, 3, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::WLoadSig, [2, 0, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::WAShr, [3, 2, 1, width, 0, 0, 0]),
+            ir::Insn::new(ir::Op::WStore, [2, 3, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ];
         let mut sig_xz = vec![0u32; 3 * words as usize];
         for word in 0..words as usize {
@@ -3590,18 +3590,18 @@ fn case_jmp_table_matches_reference_on_both_kernels() {
     // Pool entries: pc2 (case 0), pc5 (case 1), pc8 (case 2 / default).
     let make = |idx: u32| {
         let insns = vec![
-            ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0]),
-            ir::Insn::new(ir::Op::CaseJmp, [0, 0, 3, 8, 0]),
-            ir::Insn::new(ir::Op::Const, [1, 0x11, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0]),
-            ir::Insn::new(ir::Op::Jmp, [7, 0, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Const, [1, 0x22, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0]),
-            ir::Insn::new(ir::Op::Jmp, [10, 0, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Const, [1, 0x33, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0]),
-            ir::Insn::new(ir::Op::Jmp, [11, 0, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::CaseJmp, [0, 0, 3, 8, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Const, [1, 0x11, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Jmp, [7, 0, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Const, [1, 0x22, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Jmp, [10, 0, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Const, [1, 0x33, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Jmp, [11, 0, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ];
         direct_program(vec![ir::Signal::new(16, false)], 2, insns, vec![2, 5, 8])
     };
@@ -3618,21 +3618,21 @@ fn case_mask_jmp_table_matches_reference_on_both_kernels() {
     // width 2, lo 0, mask 0xFF; pool: pc2, pc5, pc8, pc11.
     let make = |value: u32| {
         let insns = vec![
-            ir::Insn::new(ir::Op::Const, [0, value, 0, 0, 0]),
-            ir::Insn::new(ir::Op::CaseMaskJmp, [0, 0xFF, 0, 3, 0]),
-            ir::Insn::new(ir::Op::Const, [1, 0x11, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0]),
-            ir::Insn::new(ir::Op::Jmp, [8, 0, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Const, [1, 0x22, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0]),
-            ir::Insn::new(ir::Op::Jmp, [11, 0, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Const, [1, 0x33, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0]),
-            ir::Insn::new(ir::Op::Jmp, [14, 0, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Const, [1, 0x44, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0]),
-            ir::Insn::new(ir::Op::Jmp, [15, 0, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::Const, [0, value, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::CaseMaskJmp, [0, 0xFF, 0, 3, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Const, [1, 0x11, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Jmp, [8, 0, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Const, [1, 0x22, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Jmp, [11, 0, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Const, [1, 0x33, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Jmp, [14, 0, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Const, [1, 0x44, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Jmp, [15, 0, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ];
         direct_program(
             vec![ir::Signal::new(16, false)],
@@ -3655,11 +3655,11 @@ fn dynamic_select_and_store_match_reference_on_both_kernels() {
 
     // BitDyn: valid dynamic bit extract.
     let insns = vec![
-        ir::Insn::new(ir::Op::Const, [3, 5, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::BitDyn, [2, 1, 3, 16, 0]),
-        ir::Insn::new(ir::Op::Store, [1, 2, u32::MAX, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [3, 5, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::BitDyn, [2, 1, 3, 16, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [1, 2, u32::MAX, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_program(signals.clone(), 4, insns, Vec::new());
     let init = direct_init(&program, 0xA55A);
@@ -3667,10 +3667,10 @@ fn dynamic_select_and_store_match_reference_on_both_kernels() {
 
     // BitDyn: index >= width faults.
     let insns = vec![
-        ir::Insn::new(ir::Op::Const, [3, 16, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::BitDyn, [2, 1, 3, 16, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [3, 16, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::BitDyn, [2, 1, 3, 16, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_program(signals.clone(), 4, insns, Vec::new());
     let init = direct_init(&program, 0xA55A);
@@ -3678,11 +3678,11 @@ fn dynamic_select_and_store_match_reference_on_both_kernels() {
 
     // RangeSelW: upward +: select.
     let insns = vec![
-        ir::Insn::new(ir::Op::Const, [3, 4, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::RangeSelW, [2, 1, 3, 4, 0]),
-        ir::Insn::new(ir::Op::Store, [1, 2, u32::MAX, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [3, 4, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::RangeSelW, [2, 1, 3, 4, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [1, 2, u32::MAX, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_program(signals.clone(), 4, insns, Vec::new());
     let init = direct_init(&program, 0xA55A);
@@ -3690,11 +3690,11 @@ fn dynamic_select_and_store_match_reference_on_both_kernels() {
 
     // RangeSelW: downward -: select.
     let insns = vec![
-        ir::Insn::new(ir::Op::Const, [3, 5, 0, 0, 0]),
-        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::RangeSelW, [2, 1, 3, 4, 1]),
-        ir::Insn::new(ir::Op::Store, [1, 2, u32::MAX, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [3, 5, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [1, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::RangeSelW, [2, 1, 3, 4, 1, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [1, 2, u32::MAX, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_program(signals.clone(), 4, insns, Vec::new());
     let init = direct_init(&program, 0xA55A);
@@ -3702,10 +3702,10 @@ fn dynamic_select_and_store_match_reference_on_both_kernels() {
 
     // SigRangeDyn: valid dynamic signal slice.
     let insns = vec![
-        ir::Insn::new(ir::Op::Const, [3, 4, 0, 0, 0]),
-        ir::Insn::new(ir::Op::SigRangeDyn, [2, 1, 3, 4, 16]),
-        ir::Insn::new(ir::Op::Store, [0, 2, u32::MAX, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [3, 4, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::SigRangeDyn, [2, 1, 3, 4, 16, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [0, 2, u32::MAX, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_program(signals.clone(), 4, insns, Vec::new());
     let init = direct_init(&program, 0x0F0F);
@@ -3713,9 +3713,9 @@ fn dynamic_select_and_store_match_reference_on_both_kernels() {
 
     // SigRangeDyn: slice past the signal width faults.
     let insns = vec![
-        ir::Insn::new(ir::Op::Const, [3, 14, 0, 0, 0]),
-        ir::Insn::new(ir::Op::SigRangeDyn, [2, 1, 3, 4, 16]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [3, 14, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::SigRangeDyn, [2, 1, 3, 4, 16, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_program(signals.clone(), 4, insns, Vec::new());
     let init = direct_init(&program, 0x0F0F);
@@ -3724,10 +3724,10 @@ fn dynamic_select_and_store_match_reference_on_both_kernels() {
     // BitStoreDyn: valid dynamic bit write; out-of-range index is dropped.
     for (idx, label) in [(7u32, "BitStoreDyn valid"), (16, "BitStoreDyn dropped")] {
         let insns = vec![
-            ir::Insn::new(ir::Op::Const, [3, idx, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Const, [2, 1, 0, 0, 0]),
-            ir::Insn::new(ir::Op::BitStoreDyn, [0, 3, 2, 16, 0]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::Const, [3, idx, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Const, [2, 1, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::BitStoreDyn, [0, 3, 2, 16, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ];
         let program = direct_program(signals.clone(), 4, insns, Vec::new());
         let init = direct_init(&program, 0xA55A);
@@ -3736,10 +3736,10 @@ fn dynamic_select_and_store_match_reference_on_both_kernels() {
 
     // RangeStoreDyn: valid blocking slice store.
     let insns = vec![
-        ir::Insn::new(ir::Op::Const, [3, 4, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [2, 0xB, 0, 0, 0]),
-        ir::Insn::new(ir::Op::RangeStoreDyn, [0, 3, 2, 4, 16]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [3, 4, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [2, 0xB, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::RangeStoreDyn, [0, 3, 2, 4, 16, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_program(signals.clone(), 4, insns, Vec::new());
     let init = direct_init(&program, 0xA55A);
@@ -3747,10 +3747,10 @@ fn dynamic_select_and_store_match_reference_on_both_kernels() {
 
     // RangeStoreDyn: slice past the signal width faults.
     let insns = vec![
-        ir::Insn::new(ir::Op::Const, [3, 14, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [2, 0xB, 0, 0, 0]),
-        ir::Insn::new(ir::Op::RangeStoreDyn, [0, 3, 2, 4, 16]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [3, 14, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [2, 0xB, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::RangeStoreDyn, [0, 3, 2, 4, 16, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_program(signals.clone(), 4, insns, Vec::new());
     let init = direct_init(&program, 0xA55A);
@@ -3762,10 +3762,10 @@ fn dynamic_select_and_store_match_reference_on_both_kernels() {
         (14, "RangeStoreNbaDyn out of range"),
     ] {
         let insns = vec![
-            ir::Insn::new(ir::Op::Const, [3, lo, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Const, [2, 0xB, 0, 0, 0]),
-            ir::Insn::new(ir::Op::RangeStoreNbaDyn, [0, 3, 2, 4, 16]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::Const, [3, lo, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Const, [2, 0xB, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::RangeStoreNbaDyn, [0, 3, 2, 4, 16, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ];
         let program = direct_program(signals.clone(), 4, insns, Vec::new());
         let init = direct_init(&program, 0xA55A);
@@ -3779,13 +3779,13 @@ fn dynamic_slice_crosses_words_on_wide_signal() {
     // 64-bit signal: a slice starting at bit 30 crosses the low/high word.
     let signals = vec![ir::Signal::new(64, false)];
     let insns = vec![
-        ir::Insn::new(ir::Op::Const, [3, 30, 0, 0, 0]),
-        ir::Insn::new(ir::Op::SigRangeDyn, [2, 0, 3, 16, 64]),
-        ir::Insn::new(ir::Op::Store, [0, 2, u32::MAX, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [3, 30, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [2, 0x5A, 0, 0, 0]),
-        ir::Insn::new(ir::Op::RangeStoreDyn, [0, 3, 2, 16, 64]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [3, 30, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::SigRangeDyn, [2, 0, 3, 16, 64, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [0, 2, u32::MAX, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [3, 30, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [2, 0x5A, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::RangeStoreDyn, [0, 3, 2, 16, 64, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_program(signals, 4, insns, Vec::new());
     let init = direct_init(&program, 0x0F0F);
@@ -3799,11 +3799,11 @@ fn wide_signal_bit_and_range_read_match_reference() {
     // crosses the first/second source words.
     let signals = vec![ir::Signal::new(96, false), ir::Signal::new(8, false)];
     let insns = vec![
-        ir::Insn::new(ir::Op::SigBitWide, [0, 0, 33, 0, 0]),
-        ir::Insn::new(ir::Op::SigRangeWide, [1, 0, 32, u32::MAX, 32]),
-        ir::Insn::new(ir::Op::Store, [1, 0, 1, 0, 0]),
-        ir::Insn::new(ir::Op::Store, [1, 1, 0xFF, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::SigBitWide, [0, 0, 33, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::SigRangeWide, [1, 0, 32, u32::MAX, 32, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [1, 0, 1, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [1, 1, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = direct_program(signals, 2, insns, Vec::new());
     let init = direct_init(&program, 0x5151);
@@ -4115,10 +4115,10 @@ fn element_load_matches_reference_on_both_kernels() {
     // cells 0..3, output signal 4; descriptor: first 0, range [0, 3], mask 0xFF.
     for idx in 0u32..4 {
         let insns = vec![
-            ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0]),
-            ir::Insn::new(ir::Op::ElemLoad, [0, 0, 1, 8, 0]),
-            ir::Insn::new(ir::Op::Store, [4, 1, u32::MAX, 0, 0]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::ElemLoad, [0, 0, 1, 8, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [4, 1, u32::MAX, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ];
         let program = elem_program(elem_signals(1), 2, insns, vec![0, 0, 3, 0xFF]);
         let init = direct_init(&program, 0xA55A);
@@ -4131,10 +4131,10 @@ fn element_store_blocking_matches_reference_on_both_kernels() {
     device();
     for idx in 0u32..4 {
         let insns = vec![
-            ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0]),
-            ir::Insn::new(ir::Op::ElemStore, [0, 0, 1, 8, 0]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::ElemStore, [0, 0, 1, 8, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ];
         let program = elem_program(elem_signals(0), 2, insns, vec![0, 0, 3, 0xFF]);
         let init = direct_init(&program, 0x0F0F);
@@ -4147,10 +4147,10 @@ fn element_store_nba_matches_reference_on_both_kernels() {
     device();
     for idx in 0u32..4 {
         let insns = vec![
-            ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0]),
-            ir::Insn::new(ir::Op::ElemStoreNba, [0, 0, 1, 8, 0]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::ElemStoreNba, [0, 0, 1, 8, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ];
         let program = elem_program(elem_signals(0), 2, insns, vec![0, 0, 3, 0xFF]);
         let init = direct_init(&program, 0x0F0F);
@@ -4164,9 +4164,9 @@ fn element_store_nba_from_signal_matches_reference_on_both_kernels() {
     // cells 0..3, source signal 4; NBA element snapshot sourced from signal 4.
     for idx in 0u32..4 {
         let insns = vec![
-            ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0]),
-            ir::Insn::new(ir::Op::ElemStoreNbaFromSig, [0, 0, 4, 2, 8]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::ElemStoreNbaFromSig, [0, 0, 4, 2, 8, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ];
         let program = elem_program(elem_signals(1), 3, insns, vec![0, 0, 3, 0xFF]);
         let init = direct_init(&program, 0x5A5A);
@@ -4180,10 +4180,10 @@ fn nba_from_element_matches_reference_on_both_kernels() {
     // cells 0..3, index signal 4, destination signal 5.
     for idx in 0u32..4 {
         let insns = vec![
-            ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0]),
-            ir::Insn::new(ir::Op::Store, [4, 0, u32::MAX, 0, 0]),
-            ir::Insn::new(ir::Op::NbaFromElem, [0, 5, 4, 8, 0]),
-            ir::Insn::new(ir::Op::Halt, [0; 5]),
+            ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [4, 0, u32::MAX, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::NbaFromElem, [0, 5, 4, 8, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
         ];
         let program = elem_program(elem_signals(2), 1, insns, vec![0, 0, 3, 0xFF]);
         let init = direct_init(&program, 0xA55A);
@@ -4196,19 +4196,19 @@ fn element_load_oob_faults_while_oob_store_is_dropped() {
     device();
     // Load past hi=3 faults; a store at the same index is silently dropped.
     let load = vec![
-        ir::Insn::new(ir::Op::Const, [0, 4, 0, 0, 0]),
-        ir::Insn::new(ir::Op::ElemLoad, [0, 0, 1, 8, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 4, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemLoad, [0, 0, 1, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = elem_program(elem_signals(1), 2, load, vec![0, 0, 3, 0xFF]);
     let init = direct_init(&program, 0xA55A);
     assert_direct_matches(&program, &init, "ElemLoad OOB faults");
 
     let store = vec![
-        ir::Insn::new(ir::Op::Const, [0, 4, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0]),
-        ir::Insn::new(ir::Op::ElemStore, [0, 0, 1, 8, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 4, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemStore, [0, 0, 1, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = elem_program(elem_signals(0), 2, store, vec![0, 0, 3, 0xFF]);
     let init = direct_init(&program, 0x0F0F);
@@ -4226,10 +4226,10 @@ fn wide_element_load_matches_reference_on_both_kernels() {
                 ir::Signal::new(width, false),
             ];
             let insns = vec![
-                ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0]),
-                ir::Insn::new(ir::Op::WElemLoad, [0, 0, 0, width, 0]),
-                ir::Insn::new(ir::Op::WStore, [2, 0, 0, 0, 0]),
-                ir::Insn::new(ir::Op::Halt, [0; 5]),
+                ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::WElemLoad, [0, 0, 0, width, 0, 0, 0]),
+                ir::Insn::new(ir::Op::WStore, [2, 0, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::Halt, [0; 7]),
             ];
             let program = wide_elem_program(signals, 1, insns, vec![0, 0, 1, width], width);
             let init = direct_init(&program, 0xA55A);
@@ -4253,10 +4253,10 @@ fn wide_element_blocking_store_matches_reference_on_both_kernels() {
                 ir::Signal::new(width, false),
             ];
             let insns = vec![
-                ir::Insn::new(ir::Op::WLoadSig, [0, 2, 0, 0, 0]),
-                ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0]),
-                ir::Insn::new(ir::Op::WElemStore, [0, 0, 0, width, 0]),
-                ir::Insn::new(ir::Op::Halt, [0; 5]),
+                ir::Insn::new(ir::Op::WLoadSig, [0, 2, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::WElemStore, [0, 0, 0, width, 0, 0, 0]),
+                ir::Insn::new(ir::Op::Halt, [0; 7]),
             ];
             let program = wide_elem_program(signals, 1, insns, vec![0, 0, 1, width], width);
             let init = direct_init(&program, 0x0F0F);
@@ -4280,10 +4280,10 @@ fn wide_element_nba_matches_reference_on_both_kernels() {
                 ir::Signal::new(width, false),
             ];
             let insns = vec![
-                ir::Insn::new(ir::Op::WLoadSig, [0, 2, 0, 0, 0]),
-                ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0]),
-                ir::Insn::new(ir::Op::WElemStoreNba, [0, 0, 0, width, 0]),
-                ir::Insn::new(ir::Op::Halt, [0; 5]),
+                ir::Insn::new(ir::Op::WLoadSig, [0, 2, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::WElemStoreNba, [0, 0, 0, width, 0, 0, 0]),
+                ir::Insn::new(ir::Op::Halt, [0; 7]),
             ];
             let program = wide_elem_program(signals, 1, insns, vec![0, 0, 1, width], width);
             let init = direct_init(&program, 0x0F0F);
@@ -4308,9 +4308,9 @@ fn wide_nba_from_element_matches_reference_on_both_kernels() {
                 ir::Signal::new(32, false),
             ];
             let insns = vec![
-                ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0]),
-                ir::Insn::new(ir::Op::WNbaFromElem, [0, 2, 3, width, 1]),
-                ir::Insn::new(ir::Op::Halt, [0; 5]),
+                ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::WNbaFromElem, [0, 2, 3, width, 1, 0, 0]),
+                ir::Insn::new(ir::Op::Halt, [0; 7]),
             ];
             let program = wide_elem_program(signals, 1, insns, vec![0, 0, 1, width], width);
             let mut init = direct_init(&program, 0x0F0F);
@@ -4334,10 +4334,10 @@ fn wide_element_oob_load_faults_while_oob_store_is_dropped() {
         ir::Signal::new(width, false),
     ];
     let load_insns = vec![
-        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WElemLoad, [0, 0, 0, width, 0]),
-        ir::Insn::new(ir::Op::WStore, [2, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WElemLoad, [0, 0, 0, width, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WStore, [2, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let load_program = wide_elem_program(load_signals, 1, load_insns, vec![0, 0, 1, width], width);
     let load_init = direct_init(&load_program, 0xA55A);
@@ -4349,10 +4349,10 @@ fn wide_element_oob_load_faults_while_oob_store_is_dropped() {
         ir::Signal::new(width, false),
     ];
     let store_insns = vec![
-        ir::Insn::new(ir::Op::WLoadSig, [0, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WElemStore, [0, 0, 0, width, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::WLoadSig, [0, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WElemStore, [0, 0, 0, width, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let store_program =
         wide_elem_program(store_signals, 1, store_insns, vec![0, 0, 1, width], width);
@@ -4365,10 +4365,10 @@ fn wide_element_oob_load_faults_while_oob_store_is_dropped() {
         ir::Signal::new(width, false),
     ];
     let nba_insns = vec![
-        ir::Insn::new(ir::Op::WLoadSig, [0, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WElemStoreNba, [0, 0, 0, width, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::WLoadSig, [0, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WElemStoreNba, [0, 0, 0, width, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let nba_program = wide_elem_program(nba_signals, 1, nba_insns, vec![0, 0, 1, width], width);
     let nba_init = direct_init(&nba_program, 0x0F0F);
@@ -4401,10 +4401,10 @@ fn packed_ram_oracle_covers_load_blocking_store_nba_and_from_signal() {
     };
 
     let load = vec![
-        ir::Insn::new(ir::Op::Const, [0, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::ElemLoad, [0, 0, 1, 8, 0]),
-        ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemLoad, [0, 0, 1, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let load_program = packed_program(vec![ir::Signal::new(8, false)], 2, load, mem.clone());
     let loaded = refcpu::run_lane(&load_program, &[], 1);
@@ -4413,10 +4413,10 @@ fn packed_ram_oracle_covers_load_blocking_store_nba_and_from_signal() {
     check(&load_program, &loaded);
 
     let store = vec![
-        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0]),
-        ir::Insn::new(ir::Op::ElemStore, [0, 0, 1, 8, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemStore, [0, 0, 1, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let store_program = packed_program(Vec::new(), 2, store, mem.clone());
     let stored = refcpu::run_lane(&store_program, &[], 1);
@@ -4425,10 +4425,10 @@ fn packed_ram_oracle_covers_load_blocking_store_nba_and_from_signal() {
     check(&store_program, &stored);
 
     let nba = vec![
-        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0]),
-        ir::Insn::new(ir::Op::ElemStoreNba, [0, 0, 1, 8, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemStoreNba, [0, 0, 1, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let nba_program = packed_program(Vec::new(), 2, nba, mem.clone());
     let nba_run = refcpu::run_lane(&nba_program, &[], 1);
@@ -4436,11 +4436,11 @@ fn packed_ram_oracle_covers_load_blocking_store_nba_and_from_signal() {
     check(&nba_program, &nba_run);
 
     let from_sig = vec![
-        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0]),
-        ir::Insn::new(ir::Op::ElemStoreNbaFromSig, [0, 0, 0, 2, 8]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 2, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemStoreNbaFromSig, [0, 0, 0, 2, 8, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let from_sig_program =
         packed_program(vec![ir::Signal::new(8, false)], 3, from_sig, mem.clone());
@@ -4450,10 +4450,10 @@ fn packed_ram_oracle_covers_load_blocking_store_nba_and_from_signal() {
 
     let source = vec![ir::Signal::new(8, false), ir::Signal::new(8, false)];
     let nba_from_elem = vec![
-        ir::Insn::new(ir::Op::Const, [0, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Store, [1, 0, u32::MAX, 0, 0]),
-        ir::Insn::new(ir::Op::NbaFromElem, [0, 0, 1, 0xFF, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [1, 0, u32::MAX, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::NbaFromElem, [0, 0, 1, 0xFF, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let source_program = packed_program(source, 1, nba_from_elem, mem);
     let source_run = refcpu::run_lane(&source_program, &[], 1);
@@ -4516,10 +4516,10 @@ fn wide_packed_ram_load_blocking_store_matches_reference() {
         for idx in 0..count {
             let signals = vec![ir::Signal::new(width, false); 3];
             let load = vec![
-                ir::Insn::new(ir::Op::Const, [1, idx, 0, 0, 0]),
-                ir::Insn::new(ir::Op::WElemLoad, [0, 1, 0, width, 0]),
-                ir::Insn::new(ir::Op::WStore, [0, 0, 0, 0, 0]),
-                ir::Insn::new(ir::Op::Halt, [0; 5]),
+                ir::Insn::new(ir::Op::Const, [1, idx, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::WElemLoad, [0, 1, 0, width, 0, 0, 0]),
+                ir::Insn::new(ir::Op::WStore, [0, 0, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::Halt, [0; 7]),
             ];
             let load_program =
                 wide_packed_program(signals, width, count, 2, load, mem_init.clone());
@@ -4529,10 +4529,10 @@ fn wide_packed_ram_load_blocking_store_matches_reference() {
 
             let store_signals = vec![ir::Signal::new(width, false); 3];
             let store = vec![
-                ir::Insn::new(ir::Op::WLoadSig, [0, 2, 0, 0, 0]),
-                ir::Insn::new(ir::Op::Const, [1, idx, 0, 0, 0]),
-                ir::Insn::new(ir::Op::WElemStore, [0, 1, 0, width, 0]),
-                ir::Insn::new(ir::Op::Halt, [0; 5]),
+                ir::Insn::new(ir::Op::WLoadSig, [0, 2, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::Const, [1, idx, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::WElemStore, [0, 1, 0, width, 0, 0, 0]),
+                ir::Insn::new(ir::Op::Halt, [0; 7]),
             ];
             let store_program =
                 wide_packed_program(store_signals, width, count, 2, store, mem_init.clone());
@@ -4542,10 +4542,10 @@ fn wide_packed_ram_load_blocking_store_matches_reference() {
 
             let nba_signals = vec![ir::Signal::new(width, false); 3];
             let nba = vec![
-                ir::Insn::new(ir::Op::WLoadSig, [0, 2, 0, 0, 0]),
-                ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0]),
-                ir::Insn::new(ir::Op::WElemStoreNba, [0, 1, 0, width, 0]),
-                ir::Insn::new(ir::Op::Halt, [0; 5]),
+                ir::Insn::new(ir::Op::WLoadSig, [0, 2, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::WElemStoreNba, [0, 1, 0, width, 0, 0, 0]),
+                ir::Insn::new(ir::Op::Halt, [0; 7]),
             ];
             let nba_program =
                 wide_packed_program(nba_signals, width, count, 2, nba, mem_init.clone());
@@ -4560,9 +4560,9 @@ fn wide_packed_ram_load_blocking_store_matches_reference() {
                 ir::Signal::new(32, false),
             ];
             let from = vec![
-                ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0]),
-                ir::Insn::new(ir::Op::WNbaFromElem, [0, 2, 3, width, 1]),
-                ir::Insn::new(ir::Op::Halt, [0; 5]),
+                ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0, 0, 0]),
+                ir::Insn::new(ir::Op::WNbaFromElem, [0, 2, 3, width, 1, 0, 0]),
+                ir::Insn::new(ir::Op::Halt, [0; 7]),
             ];
             let from_program =
                 wide_packed_program(from_signals, width, count, 1, from, mem_init.clone());
@@ -4587,10 +4587,10 @@ fn four_state_wide_element_masks_match_memory_kernel() {
     let signal_desc = vec![0u32, 0, 0, width];
 
     let ram_insns = vec![
-        ir::Insn::new(ir::Op::Const, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WElemLoad, [0, 0, 1, width, 0]),
-        ir::Insn::new(ir::Op::WElemStore, [0, 0, 1, width, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WElemLoad, [0, 0, 1, width, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WElemStore, [0, 0, 1, width, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let ram_program = wide_four_state_packed_program(
         vec![ir::Signal::new(width, false); 2],
@@ -4607,10 +4607,10 @@ fn four_state_wide_element_masks_match_memory_kernel() {
     assert_four_state_memory_matches(&ram_program, &ram_init, "wide element RAM mask copy");
 
     let signal_insns = vec![
-        ir::Insn::new(ir::Op::Const, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WElemLoad, [0, 0, 1, width, 0]),
-        ir::Insn::new(ir::Op::WElemStore, [0, 0, 1, width, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WElemLoad, [0, 0, 1, width, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WElemStore, [0, 0, 1, width, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let signal_program = wide_four_state_packed_program(
         vec![ir::Signal::new(width, false); 2],
@@ -4631,10 +4631,10 @@ fn four_state_wide_element_masks_match_memory_kernel() {
     );
 
     let unknown_index_insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WElemLoad, [0, 0, 1, width, 0]),
-        ir::Insn::new(ir::Op::WStore, [0, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WElemLoad, [0, 0, 1, width, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WStore, [0, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let mut unknown_sig_xz = sig_xz_init.clone();
     unknown_sig_xz[words as usize..].fill(0xFF);
@@ -4671,10 +4671,10 @@ fn four_state_wide_nba_masks_match_memory_kernel() {
     let mut source_sig_xz = vec![0u32; 2 * words as usize];
     source_sig_xz[words as usize..].fill(0xFF);
     let ram_nba_insns = vec![
-        ir::Insn::new(ir::Op::WLoadSig, [0, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WElemStoreNba, [0, 0, 0, width, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::WLoadSig, [0, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WElemStoreNba, [0, 0, 0, width, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let ram_nba_program = wide_four_state_packed_program(
         vec![ir::Signal::new(width, false); 2],
@@ -4697,10 +4697,10 @@ fn four_state_wide_nba_masks_match_memory_kernel() {
     let mut signal_sig_xz = vec![0u32; 3 * words as usize];
     signal_sig_xz[words as usize..2 * words as usize].fill(0xFF);
     let signal_nba_insns = vec![
-        ir::Insn::new(ir::Op::WLoadSig, [0, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WElemStoreNba, [0, 0, 0, width, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::WLoadSig, [0, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WElemStoreNba, [0, 0, 0, width, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let signal_nba_program = wide_four_state_packed_program(
         vec![ir::Signal::new(width, false); 3],
@@ -4721,10 +4721,10 @@ fn four_state_wide_nba_masks_match_memory_kernel() {
     );
 
     let from_packed_insns = vec![
-        ir::Insn::new(ir::Op::Const, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Store, [3, 0, u32::MAX, 0, 0]),
-        ir::Insn::new(ir::Op::WNbaFromElem, [0, 2, 3, width, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [3, 0, u32::MAX, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WNbaFromElem, [0, 2, 3, width, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let from_packed_program = wide_four_state_packed_program(
         vec![ir::Signal::new(width, false); 4],
@@ -4747,8 +4747,8 @@ fn four_state_wide_nba_masks_match_memory_kernel() {
     let mut unknown_index_sig_xz = vec![0u32; 4 * words as usize];
     unknown_index_sig_xz[3 * words as usize..].fill(0xFF);
     let unknown_from_insns = vec![
-        ir::Insn::new(ir::Op::WNbaFromElem, [0, 2, 3, width, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::WNbaFromElem, [0, 2, 3, width, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let unknown_from_program = wide_four_state_packed_program(
         vec![ir::Signal::new(width, false); 4],
@@ -4769,9 +4769,9 @@ fn four_state_wide_nba_masks_match_memory_kernel() {
     );
 
     let unknown_store_insns = vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::WElemStoreNba, [0, 0, 0, width, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::LoadSig, [0, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::WElemStoreNba, [0, 0, 0, width, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let unknown_store_program = wide_four_state_packed_program(
         vec![ir::Signal::new(width, false); 2],
@@ -4801,10 +4801,10 @@ fn packed_ram_slot_beyond_sixteen_bits_matches_memory() {
     let mem_init: Vec<u32> = (0..count).map(|cell| cell & 0xFF).collect();
     let slot = count - 1;
     let insns = vec![
-        ir::Insn::new(ir::Op::Const, [0, slot, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0]),
-        ir::Insn::new(ir::Op::ElemStoreNba, [0, 0, 1, 8, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, slot, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemStoreNba, [0, 0, 1, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let program = packed_program(Vec::new(), 2, insns, mem_init);
     let reference = refcpu::run_lane(&program, &[], 1);
@@ -4832,16 +4832,16 @@ fn packed_ram_multiple_segments_remain_isolated_on_memory() {
     device();
     let signals = vec![ir::Signal::new(8, false), ir::Signal::new(8, false)];
     let insns = vec![
-        ir::Insn::new(ir::Op::Const, [0, 0, 0, 0, 0]),
-        ir::Insn::new(ir::Op::ElemLoad, [0, 0, 1, 8, 0]),
-        ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [0, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0]),
-        ir::Insn::new(ir::Op::ElemStore, [4, 0, 1, 8, 0]),
-        ir::Insn::new(ir::Op::Const, [0, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::ElemLoad, [4, 0, 1, 8, 0]),
-        ir::Insn::new(ir::Op::Store, [1, 1, u32::MAX, 0, 0]),
-        ir::Insn::new(ir::Op::Halt, [0; 5]),
+        ir::Insn::new(ir::Op::Const, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemLoad, [0, 0, 1, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [0, 1, u32::MAX, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [0, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemStore, [4, 0, 1, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [0, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemLoad, [4, 0, 1, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [1, 1, u32::MAX, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
     ];
     let seg = |count: u32| ir::MemSeg {
         base: 0,
@@ -5465,7 +5465,7 @@ fn device_pokes_and_checks_match_cpu_oracle_in_both_placements() {
     let program = direct_program(
         vec![ir::Signal::new(8, false)],
         0,
-        vec![ir::Insn::new(ir::Op::Halt, [0; 5])],
+        vec![ir::Insn::new(ir::Op::Halt, [0; 7])],
         Vec::new(),
     );
     let init = vec![0x11u32];
@@ -5566,10 +5566,10 @@ fn device_pokes_and_checks_match_cpu_oracle_in_both_placements() {
 
 fn event_counter_insns(count_sig: u32) -> Vec<ir::Insn> {
     vec![
-        ir::Insn::new(ir::Op::LoadSig, [0, count_sig, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Const, [1, 1, 0, 0, 0]),
-        ir::Insn::new(ir::Op::Add, [0, 0, 1, 0xFF, 0]),
-        ir::Insn::new(ir::Op::StoreNba, [count_sig, 0, 0, 0xFF, 0]),
+        ir::Insn::new(ir::Op::LoadSig, [0, count_sig, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [1, 1, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Add, [0, 0, 1, 0xFF, 0, 0, 0]),
+        ir::Insn::new(ir::Op::StoreNba, [count_sig, 0, 0, 0xFF, 0, 0, 0]),
     ]
 }
 
@@ -5805,7 +5805,7 @@ fn batch_timing_records_host_phases_without_mutating_results() {
     let program = direct_program(
         vec![ir::Signal::new(8, false)],
         0,
-        vec![ir::Insn::new(ir::Op::Halt, [0; 5])],
+        vec![ir::Insn::new(ir::Op::Halt, [0; 7])],
         Vec::new(),
     );
     let design = Design {
@@ -5838,7 +5838,7 @@ fn cached_pipeline_objects_reused_per_placement() {
     let program = direct_program(
         vec![ir::Signal::new(8, false)],
         0,
-        vec![ir::Insn::new(ir::Op::Halt, [0; 5])],
+        vec![ir::Insn::new(ir::Op::Halt, [0; 7])],
         Vec::new(),
     );
     let design = Design {
@@ -5888,7 +5888,7 @@ fn cached_pipeline_objects_reuse_workgroup_size_key() {
     let program = direct_program(
         vec![ir::Signal::new(8, false)],
         0,
-        vec![ir::Insn::new(ir::Op::Halt, [0; 5])],
+        vec![ir::Insn::new(ir::Op::Halt, [0; 7])],
         Vec::new(),
     );
     let design = Design {
@@ -6267,7 +6267,7 @@ fn topo_reversed_block_order_settle_matches_legacy() {
     ) {
         let start = insns.len() as u32;
         insns.extend_from_slice(body);
-        insns.push(ir::Insn::new(Op::Halt, [0; 5]));
+        insns.push(ir::Insn::new(Op::Halt, [0; 7]));
         blocks.push(ir::Block {
             start,
             len: (insns.len() as u32) - start,
@@ -6283,10 +6283,10 @@ fn topo_reversed_block_order_settle_matches_legacy() {
     // b0 clocked feed: s1 <= s1 + 1 so every cycle moves the chain.
     push_block(
         &[
-            ir::Insn::new(Op::LoadSig, [1, 1, 0, 0, 0]),
-            ir::Insn::new(Op::Const, [2, 1, 0, 0, 0]),
-            ir::Insn::new(Op::Add, [0, 1, 2, 255, 0]),
-            ir::Insn::new(Op::StoreNba, [1, 0, 0, 255, 0]),
+            ir::Insn::new(Op::LoadSig, [1, 1, 0, 0, 0, 0, 0]),
+            ir::Insn::new(Op::Const, [2, 1, 0, 0, 0, 0, 0]),
+            ir::Insn::new(Op::Add, [0, 1, 2, 255, 0, 0, 0]),
+            ir::Insn::new(Op::StoreNba, [1, 0, 0, 255, 0, 0, 0]),
         ],
         ir::BlockKind::Clocked,
         &mut blocks,
@@ -6295,8 +6295,8 @@ fn topo_reversed_block_order_settle_matches_legacy() {
     // b1 (consumer, low block id): s2 = s3 — reads what b2 produces
     push_block(
         &[
-            ir::Insn::new(Op::LoadSig, [0, 3, 0, 0, 0]),
-            ir::Insn::new(Op::Store, [2, 0, u32::MAX, 0, 0]),
+            ir::Insn::new(Op::LoadSig, [0, 3, 0, 0, 0, 0, 0]),
+            ir::Insn::new(Op::Store, [2, 0, u32::MAX, 0, 0, 0, 0]),
         ],
         ir::BlockKind::Comb,
         &mut blocks,
@@ -6305,9 +6305,9 @@ fn topo_reversed_block_order_settle_matches_legacy() {
     // b2 (producer): s3 = s1 + 1
     push_block(
         &[
-            ir::Insn::new(Op::LoadSig, [1, 1, 0, 0, 0]),
-            ir::Insn::new(Op::Add, [0, 1, 2, 255, 0]),
-            ir::Insn::new(Op::Store, [3, 0, 255, 0, 0]),
+            ir::Insn::new(Op::LoadSig, [1, 1, 0, 0, 0, 0, 0]),
+            ir::Insn::new(Op::Add, [0, 1, 2, 255, 0, 0, 0]),
+            ir::Insn::new(Op::Store, [3, 0, 255, 0, 0, 0, 0]),
         ],
         ir::BlockKind::Comb,
         &mut blocks,
@@ -6316,9 +6316,9 @@ fn topo_reversed_block_order_settle_matches_legacy() {
     // b3 (chain tail): s0 = s2 + 1 — reads what b1 produces
     push_block(
         &[
-            ir::Insn::new(Op::LoadSig, [1, 2, 0, 0, 0]),
-            ir::Insn::new(Op::Add, [0, 1, 2, 255, 0]),
-            ir::Insn::new(Op::Store, [0, 0, 255, 0, 0]),
+            ir::Insn::new(Op::LoadSig, [1, 2, 0, 0, 0, 0, 0]),
+            ir::Insn::new(Op::Add, [0, 1, 2, 255, 0, 0, 0]),
+            ir::Insn::new(Op::Store, [0, 0, 255, 0, 0, 0, 0]),
         ],
         ir::BlockKind::Comb,
         &mut blocks,
@@ -6378,3 +6378,91 @@ fn topo_reversed_block_order_settle_matches_legacy() {
     let s1 = reference.signals[p.signals[1].offset as usize];
     assert_eq!(s1, 4, "clocked feed must tick once per cycle");
 }
+
+#[test]
+fn load_sig2_fused_pair_matches_reference() {
+    for placement in [driver::Placement::Private, driver::Placement::Memory] {
+        // Unfused: two LoadSig records.
+        let insns_pair = vec![
+            ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::LoadSig, [1, 1, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Xor, [2, 0, 1, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [2, 2, u32::MAX, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
+        ];
+        // Fused: one LoadSig2 record with the same semantics.
+        let insns_fused = vec![
+            ir::Insn::new(ir::Op::LoadSig2, [0, 0, 1, 1, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Xor, [2, 0, 1, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Store, [2, 2, u32::MAX, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Halt, [0; 7]),
+        ];
+        let mut runs = Vec::new();
+        for (tag, insns) in [("pair", insns_pair), ("fused", insns_fused)] {
+            let len = insns.len() as u32;
+            let program = ir::Program {
+                insns,
+                blocks: vec![ir::Block {
+                    start: 0,
+                    len,
+                    kind: ir::BlockKind::Comb,
+                    clock_sig: u32::MAX,
+                    edge: 0,
+                    event: 0,
+                }],
+                num_regs: 3,
+                signals: vec![ir::Signal::new(32, false), ir::Signal::new(32, false), ir::Signal::new(32, false)],
+                nba_cap: 1,
+                max_settle: ir::MAX_SETTLE,
+                reg_words: 0,
+                sig_stride: 0,
+                const_words: Vec::new(),
+                jump_words: Vec::new(),
+                elem_words: Vec::new(),
+                mem_segs: Vec::new(),
+                mem_init: Vec::new(),
+                mem_stride: 0,
+                sig_xz_init: Vec::new(),
+                mem_xz_init: Vec::new(),
+                four_state: false,
+                settle_order: Vec::new(),
+                has_comb_cycle: false,
+                layer_block_offs: Vec::new(),
+                layer_blocks: Vec::new(),
+                block_reads_offs: Vec::new(),
+                block_reads: Vec::new(),
+                max_comb_layer: 0,
+                dynamic_read_bits: Vec::new(),
+                cycle_member_bits: Vec::new(),
+                block_layer: Vec::new(),
+                word_readers_offs: Vec::new(),
+                word_readers: Vec::new(),
+            };
+            let mut program = program;
+            program.finalize();
+            let init = vec![0x5A_5A_A5A5, 0x0F_0F_1234, 0];
+            let reference = refcpu::run_lane(&program, &init, 1);
+            let design = Design {
+                program: program.clone(),
+                names: vec![],
+                rejected: vec![],
+                notes: vec![],
+            };
+            let (gpu_vals, outcome) = run_one_with(&design, &init, 1, placement);
+            assert_eq!(
+                outcome.status,
+                reference.outcome.unwrap().status,
+                "{tag} {placement:?}: status differs"
+            );
+            assert_eq!(
+                gpu_vals, reference.signals,
+                "{tag} {placement:?}: signal image differs"
+            );
+            runs.push((tag.to_string(), gpu_vals));
+        }
+        assert_eq!(runs[0].1, runs[1].1, "{placement:?}: fused stream changed the result");
+    }
+}
+
+
+
