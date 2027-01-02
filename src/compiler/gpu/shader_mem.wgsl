@@ -301,13 +301,13 @@ fn apply_checks(global_cycle: u32) {
             let expected = commands[base + 4u] & commands[base + 5u];
             let actual = sget(sig_off(signal) + word) & commands[base + 5u];
             if (actual != expected) {
-                let rec = lane * failure_stride() + 1u + fail_n * 6u;
-                failures[rec] = global_cycle;
-                failures[rec + 1u] = signal;
-                failures[rec + 2u] = word;
-                failures[rec + 3u] = expected;
-                failures[rec + 4u] = actual;
-                failures[rec + 5u] = commands[base + 5u];
+                let rec = 1u + fail_n * 6u;
+                failures[lidx(rec)] = global_cycle;
+                failures[lidx(rec + 1u)] = signal;
+                failures[lidx(rec + 2u)] = word;
+                failures[lidx(rec + 3u)] = expected;
+                failures[lidx(rec + 4u)] = actual;
+                failures[lidx(rec + 5u)] = commands[base + 5u];
                 fail_n = fail_n + 1u;
             }
         }
@@ -315,14 +315,13 @@ fn apply_checks(global_cycle: u32) {
 }
 
 fn sget(i: u32) -> u32 {
-    return sigs[lane * P.sig_stride + i];
+    return sigs[lidx(i)];
 }
 fn sset(i: u32, v: u32) {
-    let base = lane * P.sig_stride;
-    let old = sigs[base + i];
+    let old = sigs[lidx(i)];
     if (old != v) {
         note_write(i, old);
-        sigs[base + i] = v;
+        sigs[lidx(i)] = v;
     }
 }
 // Combined dirty-word snapshot + sparse event record. The first value change
@@ -332,38 +331,36 @@ fn sset(i: u32, v: u32) {
 // the same (word, bit) address, so one call handles both with one base calc.
 fn note_write(idx: u32, old: u32) {
     if (P.n_prune == 0u) { return; }
-    let dbase = lane * P.dirty_stride;
     let w = idx / 32u;
     let bit = 1u << (idx % 32u);
-    let sbase = dbase + 2u * P.dirty_words;
-    let touched = prune_dirty[sbase + w];
+    let sb = 2u * P.dirty_words + w;
+    let touched = prune_dirty[lidx(sb)];
     if ((touched & bit) == 0u) {
-        prune_dirty[sbase + w] = touched | bit;
-        settle_shadow[lane * P.sig_stride + idx] = old;
+        prune_dirty[lidx(sb)] = touched | bit;
+        settle_shadow[lidx(idx)] = old;
     }
-    let cur = prune_dirty[dbase + w];
+    let cur = prune_dirty[lidx(w)];
     if ((cur & bit) == 0u) {
-        prune_dirty[dbase + w] = cur | bit;
-        let len = prune_dirty[dbase + P.d_dirty_len];
+        prune_dirty[lidx(w)] = cur | bit;
+        let len = prune_dirty[lidx(P.d_dirty_len)];
         if (len < P.sig_stride) {
-            prune_dirty[dbase + P.d_dirty_list + len] = idx;
-            prune_dirty[dbase + P.d_dirty_len] = len + 1u;
+            prune_dirty[lidx(P.d_dirty_list + len)] = idx;
+            prune_dirty[lidx(P.d_dirty_len)] = len + 1u;
         }
     }
     round_changed = 1u;
 }
 fn snap_net() -> u32 {
-    let sbase = lane * P.dirty_stride + 2u * P.dirty_words;
-    let base = lane * P.sig_stride;
     var net = 0u;
     for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
-        var bits = prune_dirty[sbase + w];
+        let sb = 2u * P.dirty_words + w;
+        var bits = prune_dirty[lidx(sb)];
         if (bits == 0u) { continue; }
-        prune_dirty[sbase + w] = 0u;
+        prune_dirty[lidx(sb)] = 0u;
         loop {
             let b = countTrailingZeros(bits);
             let idx = w * 32u + b;
-            if (settle_shadow[base + idx] != sigs[base + idx]) { net = 1u; }
+            if (settle_shadow[lidx(idx)] != sigs[lidx(idx)]) { net = 1u; }
             bits = bits & (bits - 1u);
             if (bits == 0u) { break; }
         }
@@ -372,18 +369,17 @@ fn snap_net() -> u32 {
 }
 fn mark_dirty(idx: u32) {
     if (P.n_prune != 0u) {
-        let dbase = lane * P.dirty_stride;
         let w = idx / 32u;
         let bit = 1u << (idx % 32u);
-        let cur = prune_dirty[dbase + w];
+        let cur = prune_dirty[lidx(w)];
         if ((cur & bit) == 0u) {
-            prune_dirty[dbase + w] = cur | bit;
+            prune_dirty[lidx(w)] = cur | bit;
             // Sparse dirty-word list: each plane word is appended once (as its
             // plane-word index), so event dispatch visits only changed words.
-            let len = prune_dirty[dbase + P.d_dirty_len];
+            let len = prune_dirty[lidx(P.d_dirty_len)];
             if (len < P.sig_stride) {
-                prune_dirty[dbase + P.d_dirty_list + len] = idx;
-                prune_dirty[dbase + P.d_dirty_len] = len + 1u;
+                prune_dirty[lidx(P.d_dirty_list + len)] = idx;
+                prune_dirty[lidx(P.d_dirty_len)] = len + 1u;
             }
         }
         round_changed = 1u;
@@ -391,29 +387,29 @@ fn mark_dirty(idx: u32) {
 }
 fn rget(i: u32) -> u32 {
     if (P.private_regs != 0u) { return R[i]; }
-    return regs[lane * P.n_regs + i];
+    return regs[lidx(i)];
 }
 fn rset(i: u32, v: u32) {
     if (P.private_regs != 0u) {
         R[i] = v;
     } else {
-        regs[lane * P.n_regs + i] = v;
+        regs[lidx(i)] = v;
     }
 }
 fn wget(r: u32, word: u32) -> u32 {
-    return wregs[lane * (P.n_regs * P.reg_words) + w_off(r) + word];
+    return wregs[lidx(w_off(r) + word)];
 }
 fn wset(r: u32, word: u32, v: u32) {
-    wregs[lane * (P.n_regs * P.reg_words) + w_off(r) + word] = v;
+    wregs[lidx(w_off(r) + word)] = v;
 }
 fn nba_stride() -> u32 {
     return P.nba_cap * entry_words();
 }
 fn nget(i: u32) -> u32 {
-    return nba[lane * nba_stride() + i];
+    return nba[lidx(i)];
 }
 fn nset(i: u32, v: u32) {
-    nba[lane * nba_stride() + i] = v;
+    nba[lidx(i)] = v;
 }
 
 // ---- Unknown-mask (X/Z) plane accessors ------------------------------------
@@ -423,15 +419,18 @@ fn nset(i: u32, v: u32) {
 fn four() -> u32 {
     return @XEZIM_FOUR_STATE@u;
 }
+// Per-lane arrays are stored lane-fastest: word `i` of lane `l` lives at
+// `i * n_lanes + l`, so the 32 lanes of a warp touch adjacent words
+// (coalesced 128-byte transactions instead of 32 scattered cache lines).
+fn lidx(i: u32) -> u32 { return i * P.n_lanes + lane; }
 fn sxget(i: u32) -> u32 {
     if (four() == 0u) { return 0u; }
-    return sigs_xz[lane * P.sig_stride + i];
+    return sigs_xz[lidx(i)];
 }
 fn sxset(i: u32, v: u32) {
     if (four() != 0u) {
-        let base = lane * P.sig_stride;
-        if (sigs_xz[base + i] != v) {
-            sigs_xz[base + i] = v;
+        if (sigs_xz[lidx(i)] != v) {
+            sigs_xz[lidx(i)] = v;
             mark_dirty(i);
         }
     }
@@ -445,24 +444,22 @@ const RESET_EDGE_NEGEDGE: u32 = 2u;
 const RESET_EDGE_ANY: u32 = 3u;
 
 fn edge_stride() -> u32 { return (P.n_sigs + 31u) / 32u; }
-fn edge_lane_base() -> u32 { return lane * edge_stride() * 2u; }
 fn edge_bit(sig: u32, unknown: bool) -> bool {
     let word = sig >> 5u;
     let bit = sig & 31u;
     let plane = select(0u, edge_stride(), unknown);
-    let base = edge_lane_base() + plane;
-    return (edge_state[base + word] & (1u << bit)) != 0u;
+    return (edge_state[lidx(plane + word)] & (1u << bit)) != 0u;
 }
 fn set_edge_bit(sig: u32, unknown: bool, value: bool) {
     let word = sig >> 5u;
     let bit = sig & 31u;
     let plane = select(0u, edge_stride(), unknown);
-    let base = edge_lane_base() + plane;
     let mask = 1u << bit;
+    let at = lidx(plane + word);
     if (value) {
-        edge_state[base + word] = edge_state[base + word] | mask;
+        edge_state[at] = edge_state[at] | mask;
     } else {
-        edge_state[base + word] = edge_state[base + word] & ~mask;
+        edge_state[at] = edge_state[at] & ~mask;
     }
 }
 fn scalar_known(sig: u32) -> bool {
@@ -532,20 +529,20 @@ fn update_block_edges(k: u32) {
 
 fn rxget(i: u32) -> u32 {
     if (four() == 0u) { return 0u; }
-    return regs_xz[lane * P.n_regs + i];
+    return regs_xz[lidx(i)];
 }
 fn rxset(i: u32, v: u32) {
     if (four() != 0u) {
-        regs_xz[lane * P.n_regs + i] = v;
+        regs_xz[lidx(i)] = v;
     }
 }
 fn wxget(r: u32, word: u32) -> u32 {
     if (four() == 0u) { return 0u; }
-    return wregs_xz[lane * (P.n_regs * P.reg_words) + w_off(r) + word];
+    return wregs_xz[lidx(w_off(r) + word)];
 }
 fn wxset(r: u32, word: u32, v: u32) {
     if (four() != 0u) {
-        wregs_xz[lane * (P.n_regs * P.reg_words) + w_off(r) + word] = v;
+        wregs_xz[lidx(w_off(r) + word)] = v;
     }
 }
 fn poison_binary(d: u32, a: u32, b: u32, mask: u32) {
@@ -580,11 +577,11 @@ fn elem_xz(r: ElemRef) -> u32 {
 }
 fn nxget(i: u32) -> u32 {
     if (four() == 0u) { return 0u; }
-    return nba_xz[lane * nba_stride() + i];
+    return nba_xz[lidx(i)];
 }
 fn nxset(i: u32, v: u32) {
     if (four() != 0u) {
-        nba_xz[lane * nba_stride() + i] = v;
+        nba_xz[lidx(i)] = v;
     }
 }
 
@@ -665,45 +662,44 @@ fn mem_cell(seg: u32, slot: u32) -> u32 {
 // word maps to the lane's pool slot once its page has been written, else to
 // the shared init word. `rams_xz` mirrors the same layout on the four-state
 // path; a page allocates in both planes in lockstep.
-fn ram_tbase() -> u32 {
-    return lane * (P.ram_pages + 1u);
+// The shared init region `rams[0..mem_stride)` is lane-independent; the pool
+// is lane-fastest per pool word: `mem_stride + pool_word * n_lanes + lane`.
+fn ram_pool_at(pool_word: u32) -> u32 {
+    return P.mem_stride + pool_word * P.n_lanes + lane;
 }
 fn ram_read(idx: u32) -> u32 {
-    let slot = ram_tables[ram_tbase() + (idx >> RAM_PAGE_SHIFT)];
+    let slot = ram_tables[lidx(idx >> RAM_PAGE_SHIFT)];
     if (slot == 0xFFFFFFFFu) {
         return rams[idx];
     }
-    return rams[P.mem_stride + lane * P.ram_pool_stride
-        + (slot << RAM_PAGE_SHIFT) + (idx & RAM_PAGE_MASK)];
+    return rams[ram_pool_at((slot << RAM_PAGE_SHIFT) + (idx & RAM_PAGE_MASK))];
 }
 // Ensure `idx`'s page has a pool slot, then return the physical word index
 // for writing (0xFFFFFFFF when the lane's page quota is exhausted).
 fn ram_touch(idx: u32) -> u32 {
     let page = idx >> RAM_PAGE_SHIFT;
-    let tb = ram_tbase();
-    var slot = ram_tables[tb + page];
+    var slot = ram_tables[lidx(page)];
     if (slot == 0xFFFFFFFFu) {
-        let count = ram_tables[tb + P.ram_pages];
+        let count = ram_tables[lidx(P.ram_pages)];
         if (count >= P.ram_quota) {
             ram_over = 1u;
             return 0xFFFFFFFFu;
         }
         slot = count;
-        ram_tables[tb + P.ram_pages] = count + 1u;
-        ram_tables[tb + page] = slot;
+        ram_tables[lidx(P.ram_pages)] = count + 1u;
+        ram_tables[lidx(page)] = slot;
         // Copy-on-write: seed the fresh pool page from the shared init image.
         let src = page << RAM_PAGE_SHIFT;
-        let dst = P.mem_stride + lane * P.ram_pool_stride + (slot << RAM_PAGE_SHIFT);
+        let dst_w = slot << RAM_PAGE_SHIFT;
         let n = min(RAM_PAGE_WORDS, P.mem_stride - src);
         for (var w: u32 = 0u; w < n; w = w + 1u) {
-            rams[dst + w] = rams[src + w];
+            rams[ram_pool_at(dst_w + w)] = rams[src + w];
             if (four() != 0u) {
-                rams_xz[dst + w] = rams_xz[src + w];
+                rams_xz[ram_pool_at(dst_w + w)] = rams_xz[src + w];
             }
         }
     }
-    return P.mem_stride + lane * P.ram_pool_stride
-        + (slot << RAM_PAGE_SHIFT) + (idx & RAM_PAGE_MASK);
+    return ram_pool_at((slot << RAM_PAGE_SHIFT) + (idx & RAM_PAGE_MASK));
 }
 fn ram_write(idx: u32, v: u32) -> bool {
     let phys = ram_touch(idx);
@@ -712,12 +708,11 @@ fn ram_write(idx: u32, v: u32) -> bool {
     return true;
 }
 fn mram_read(idx: u32) -> u32 {
-    let slot = ram_tables[ram_tbase() + (idx >> RAM_PAGE_SHIFT)];
+    let slot = ram_tables[lidx(idx >> RAM_PAGE_SHIFT)];
     if (slot == 0xFFFFFFFFu) {
         return rams_xz[idx];
     }
-    return rams_xz[P.mem_stride + lane * P.ram_pool_stride
-        + (slot << RAM_PAGE_SHIFT) + (idx & RAM_PAGE_MASK)];
+    return rams_xz[ram_pool_at((slot << RAM_PAGE_SHIFT) + (idx & RAM_PAGE_MASK))];
 }
 fn mram_write(idx: u32, v: u32) {
     let phys = ram_touch(idx);
@@ -3005,43 +3000,45 @@ fn wmul_hi32(x: u32, y: u32) -> u32 {
 // rejects oversized compute kernels). Active blocks are collected into a
 // per-layer compressed list driven by the sparse dirty-word list, so settle
 // never scans all blocks or merges the full dirty bitmap per layer.
-fn wf_push_block(b: u32, dbase: u32) {
+fn wf_push_block(b: u32) {
     let aw = b / 32u;
     let abit = 1u << (b % 32u);
-    let prev = prune_dirty[dbase + P.d_active_seen + aw];
+    let seen = P.d_active_seen + aw;
+    let prev = prune_dirty[lidx(seen)];
     if ((prev & abit) != 0u) { return; }
-    prune_dirty[dbase + P.d_active_seen + aw] = prev | abit;
+    prune_dirty[lidx(seen)] = prev | abit;
     let l = tables[P.t_block_layer + b];
     let off = tables[P.t_layer_off + l];
     let hi = tables[P.t_layer_off + l + 1u];
-    let n = prune_dirty[dbase + P.d_layer_len + l];
+    let ll = P.d_layer_len + l;
+    let n = prune_dirty[lidx(ll)];
     if (off + n < hi) {
-        prune_dirty[dbase + P.d_layer_blocks + off + n] = b;
-        prune_dirty[dbase + P.d_layer_len + l] = n + 1u;
+        prune_dirty[lidx(P.d_layer_blocks + off + n)] = b;
+        prune_dirty[lidx(ll)] = n + 1u;
     }
 }
 
-fn wf_drain_events(cursor: u32, dbase: u32) -> u32 {
-    let len = prune_dirty[dbase + P.d_dirty_len];
+fn wf_drain_events(cursor: u32) -> u32 {
+    let len = prune_dirty[lidx(P.d_dirty_len)];
     var cur = cursor;
     loop {
         if (cur >= len) { break; }
-        let pw = prune_dirty[dbase + P.d_dirty_list + cur];
+        let pw = prune_dirty[lidx(P.d_dirty_list + cur)];
         cur = cur + 1u;
         let r0 = tables[P.t_word_readers_offs + pw];
         let r1 = tables[P.t_word_readers_offs + pw + 1u];
         for (var r: u32 = r0; r < r1; r = r + 1u) {
-            wf_push_block(tables[P.t_word_readers + r], dbase);
+            wf_push_block(tables[P.t_word_readers + r]);
         }
     }
     return cur;
 }
 
-fn wf_run_layer(layer: u32, dbase: u32) -> u32 {
+fn wf_run_layer(layer: u32) -> u32 {
     let off = tables[P.t_layer_off + layer];
-    let n = prune_dirty[dbase + P.d_layer_len + layer];
+    let n = prune_dirty[lidx(P.d_layer_len + layer)];
     for (var i: u32 = 0u; i < n; i = i + 1u) {
-        let rc = run_block(prune_dirty[dbase + P.d_layer_blocks + off + i]);
+        let rc = run_block(prune_dirty[lidx(P.d_layer_blocks + off + i)]);
         if (rc != ST_OK) { return rc; }
     }
     return ST_OK;
@@ -3053,8 +3050,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (lane >= P.n_lanes) {
         return;
     }
-    let li0 = lane * 3u;
-    if (lane_info[li0] != ST_OK) {
+    if (lane_info[lidx(0)] != ST_OK) {
         return;
     }
     changed = 0u;
@@ -3063,15 +3059,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     overflow = 0u;
     ram_over = 0u;
     fault_pc = 0u;
-    fail_n = failures[lane * failure_stride()];
+    fail_n = failures[lidx(0)];
 
     for (var r: u32 = 0u; r < P.n_regs; r = r + 1u) {
         rset(r, 0u);
     }
 
-    var status: u32 = lane_info[li0];
-    var fault: u32 = lane_info[li0 + 1u];
-    var cycles: u32 = lane_info[li0 + 2u];
+    var status: u32 = lane_info[lidx(0)];
+    var fault: u32 = lane_info[lidx(1)];
+    var cycles: u32 = lane_info[lidx(2)];
     var fault_cycle: u32 = cycles;
 
     for (var c: u32 = 0u; c < P.n_cycles; c = c + 1u) {
@@ -3105,8 +3101,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         var settled = 0u;
-        let img = lane * P.sig_stride;
-        if (P.n_prune != 0u) {
+            if (P.n_prune != 0u) {
             // Wavefront settle (net-change fixed point). Acyclic layers run
             // dirty blocks only; the dedicated top cycle layer iterates in
             // place until a pass leaves the plane unchanged. Convergence is
@@ -3114,12 +3109,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // clear-then-rewrite block fires mark_dirty twice per execution
             // but leaves the net plane unchanged, so event side-effects
             // cannot drive the fixed point. Mirrors the refcpu oracle.
-            let dbase = lane * P.dirty_stride;
             // Pre-settle writes (pokes, clocked blocks, NBA commit) already
             // populated the dirty bitmap + sparse list via mark_dirty. Clear
             // only the snapshot-touched bitmap so it cannot leak into pass 0.
             for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
-                prune_dirty[dbase + 2u * P.dirty_words + w] = 0u;
+                prune_dirty[lidx(2u * P.dirty_words + w)] = 0u;
             }
             var has_cyc = 0u;
             let cyc_words = (P.n_blocks + 31u) / 32u;
@@ -3133,14 +3127,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 round = round + 1u;
                 if (round > P.max_settle) { break; }
                 for (var w: u32 = 0u; w < P.active_seen_words; w = w + 1u) {
-                    prune_dirty[dbase + P.d_active_seen + w] = 0u;
+                    prune_dirty[lidx(P.d_active_seen + w)] = 0u;
                 }
                 for (var l: u32 = 0u; l < P.max_comb_layer; l = l + 1u) {
-                    prune_dirty[dbase + P.d_layer_len + l] = 0u;
+                    prune_dirty[lidx(P.d_layer_len + l)] = 0u;
                 }
                 if (first) {
                     for (var li: u32 = tables[P.t_layer_off]; li < tables[P.t_layer_off + acyc_end]; li = li + 1u) {
-                        wf_push_block(tables[P.t_layer_blocks + li], dbase);
+                        wf_push_block(tables[P.t_layer_blocks + li]);
                     }
                 }
                 // Runtime-index read blocks are always active in their layer.
@@ -3149,14 +3143,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     loop {
                         if (dbits == 0u) { break; }
                         let b = w * 32u + countTrailingZeros(dbits);
-                        wf_push_block(b, dbase);
+                        wf_push_block(b);
                         dbits = dbits & (dbits - 1u);
                     }
                 }
                 var cursor = 0u;
                 for (var layer: u32 = 0u; layer < acyc_end; layer = layer + 1u) {
-                    cursor = wf_drain_events(cursor, dbase);
-                    let rc = wf_run_layer(layer, dbase);
+                    cursor = wf_drain_events(cursor);
+                    let rc = wf_run_layer(layer);
                     if (rc != ST_OK) {
                         status = rc;
                         fault = fault_pc;
@@ -3202,14 +3196,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // their lengths, so clearing all ~10k words of dirty_stride per
             // cycle was pure overhead.
             for (var w: u32 = 0u; w < 2u * P.dirty_words; w = w + 1u) {
-                prune_dirty[dbase + w] = 0u;
+                prune_dirty[lidx(w)] = 0u;
             }
-            prune_dirty[dbase + P.d_dirty_len] = 0u;
+            prune_dirty[lidx(P.d_dirty_len)] = 0u;
             for (var w: u32 = 0u; w < P.active_seen_words; w = w + 1u) {
-                prune_dirty[dbase + P.d_active_seen + w] = 0u;
+                prune_dirty[lidx(P.d_active_seen + w)] = 0u;
             }
             for (var l: u32 = 0u; l < P.max_comb_layer; l = l + 1u) {
-                prune_dirty[dbase + P.d_layer_len + l] = 0u;
+                prune_dirty[lidx(P.d_layer_len + l)] = 0u;
             }
 
         } else {
@@ -3224,7 +3218,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Snapshot the signal plane; convergence is the NET change over
             // the pass, so intermediate stores cannot fake progress.
             for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
-                settle_shadow[img + i] = sigs[img + i];
+                settle_shadow[lidx(i)] = sigs[lidx(i)];
             }
             for (var idx: u32 = 0u; idx < n_comb_eff; idx = idx + 1u) {
                 let k = select(P.n_clocked + idx, settle_order[idx], P.n_comb != 0u);
@@ -3243,7 +3237,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // store marks must not leak into the convergence decision.
             changed = 0u;
             for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
-                if (settle_shadow[img + i] != sigs[img + i]) {
+                if (settle_shadow[lidx(i)] != sigs[lidx(i)]) {
                     changed = 1u;
                     break;
                 }
@@ -3273,8 +3267,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         cycles = cycles + P.n_cycles;
     }
 
-    failures[lane * failure_stride()] = fail_n;
-    lane_info[li0] = status;
-    lane_info[li0 + 1u] = fault;
-    lane_info[li0 + 2u] = cycles;
+    failures[lidx(0)] = fail_n;
+    lane_info[lidx(0)] = status;
+    lane_info[lidx(1)] = fault;
+    lane_info[lidx(2)] = cycles;
 }

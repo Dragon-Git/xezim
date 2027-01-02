@@ -1122,6 +1122,51 @@ at `stop_cycle=20000` (Ibex dirties well under the 16-page quota). Tests:
 17-page quota overflow fault matching refcpu, within-quota success) and
 295/295 lib unit tests pass. ABI 20 -> 21.
 
+### 2.4.16 Lane-fastest transposed storage layout (coalesced warp access)
+
+One thread still owns one lane, but every per-lane array was stored
+lane-major (`lane * stride + word`): the 32 threads of a warp hit addresses
+~9 KiB apart, so each warp-wide storage instruction issued up to 32 separate
+128-byte transactions. With ~2000 executed instructions per lane-cycle the
+demand exceeded memory bandwidth long before lanes saturated, which is why
+the 1000-cycle throughput curve was flat between 3900 and 4096 lanes
+(0.52 M lane-cycles/s both).
+
+Both kernels now index every per-lane array word-major, lane-fastest through
+a single helper `lidx(i) = i * n_lanes + lane`: `sigs`, `sigs_xz`, `regs`,
+`regs_xz`, `wregs`, `wregs_xz`, `nba`, `nba_xz`, `lane_info`, `failures`,
+`edge_state`, `prune_dirty`, the settle snapshot planes, `ram_tables`, and
+the sparse packed-RAM pool (the shared init image stays lane-independent).
+The driver fills upload images transposed (lane-independent mask/edge/page-
+table init reduces to row replication) and un-transposes readback into the
+existing lane-major `BatchResult` API, so host-facing layouts are unchanged.
+A new `XEZIM_MAX_LANES` env override raises the default 4096-lane cap for
+probing only.
+
+**Measured (release, Ibex hello, 1000-cycle throughput probes, Memory):**
+
+| lanes | before (§2.4.15) | after | gain |
+|---|---|---|---|
+| 8 | 4.111 s (latency floor) | 4.111 s | — |
+| 64 | 4.640 s | 4.332 s | 7.1% |
+| 512 | 4.922 s | 4.643 s | 6.0% |
+| 2048 | 5.719 s (0.36 M) | 5.105 s (0.40 M) | 12.0% |
+| 3900 | 7.445 s (0.52 M) | 5.745 s (0.68 M) | 29.6% |
+| 4096 | 7.939 s (0.52 M) | 5.880 s (0.70 M) | 35.0% |
+| 6144 (override) | — | 6.304 s (0.97 M) | — |
+| 8192 (override) | — | 8.056 s (1.02 M) | — |
+
+The 4096-lane ceiling moved from 0.52 to 0.70 M lane-cycles/s (+35%) and
+keeps scaling to ~1.02 M at 8192 lanes (2x the old hard ceiling); the
+single-lane floor is unchanged (3.98 ms/cycle, layout identical for one
+lane), and per-lane upload unchanged. Single-lane 20000-cycle runs:
+status=0, stop_cycle=20000, 4.064/3.981/3.981 ms/cycle; refcpu 0.560
+ms/cycle. Tests: 112/112 differential and 295/295 lib unit tests pass.
+
+Remaining gap: single-instance latency (~4 ms/cycle) is a serial dependent-
+load chain in one thread; breaking it needs workgroup-cooperative block
+execution (parallel blocks within a layer + barriers), a kernel rewrite.
+
 
 ## 3. Correctness evidence
 

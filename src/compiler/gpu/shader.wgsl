@@ -287,6 +287,10 @@ fn failure_stride() -> u32 { return 1u + P.n_checks * 6u; }
 // wide-bank and NBA masks remain in private storage on this placement; only
 // SX is mirrored back to the signal mask buffer after dispatch.
 fn four() -> u32 { return @XEZIM_FOUR_STATE@u; }
+// Per-lane arrays are stored lane-fastest: word `i` of lane `l` lives at
+// `i * n_lanes + l`, so the 32 lanes of a warp touch adjacent words
+// (coalesced 128-byte transactions instead of 32 scattered cache lines).
+fn lidx(i: u32) -> u32 { return i * P.n_lanes + lane; }
 fn sxget(i: u32) -> u32 {
     if (four() == 0u) { return 0u; }
     return SX[i];
@@ -307,38 +311,36 @@ fn sset(i: u32, v: u32) {
 // Combined dirty-word snapshot + sparse event record (see shader_mem.wgsl).
 fn note_write(idx: u32, old: u32) {
     if (P.n_prune == 0u) { return; }
-    let dbase = lane * P.dirty_stride;
     let w = idx / 32u;
     let bit = 1u << (idx % 32u);
-    let sbase = dbase + 2u * P.dirty_words;
-    let touched = prune_dirty[sbase + w];
+    let sb = 2u * P.dirty_words + w;
+    let touched = prune_dirty[lidx(sb)];
     if ((touched & bit) == 0u) {
-        prune_dirty[sbase + w] = touched | bit;
-        settle_snap[lane * P.sig_stride * 2u + idx] = old;
+        prune_dirty[lidx(sb)] = touched | bit;
+        settle_snap[lidx(idx)] = old;
     }
-    let cur = prune_dirty[dbase + w];
+    let cur = prune_dirty[lidx(w)];
     if ((cur & bit) == 0u) {
-        prune_dirty[dbase + w] = cur | bit;
-        let len = prune_dirty[dbase + P.d_dirty_len];
+        prune_dirty[lidx(w)] = cur | bit;
+        let len = prune_dirty[lidx(P.d_dirty_len)];
         if (len < P.sig_stride) {
-            prune_dirty[dbase + P.d_dirty_list + len] = idx;
-            prune_dirty[dbase + P.d_dirty_len] = len + 1u;
+            prune_dirty[lidx(P.d_dirty_list + len)] = idx;
+            prune_dirty[lidx(P.d_dirty_len)] = len + 1u;
         }
     }
     round_changed = 1u;
 }
 fn snap_net() -> u32 {
-    let sbase = lane * P.dirty_stride + 2u * P.dirty_words;
-    let img = lane * P.sig_stride * 2u;
     var net = 0u;
     for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
-        var bits = prune_dirty[sbase + w];
+        let sb = 2u * P.dirty_words + w;
+        var bits = prune_dirty[lidx(sb)];
         if (bits == 0u) { continue; }
-        prune_dirty[sbase + w] = 0u;
+        prune_dirty[lidx(sb)] = 0u;
         loop {
             let b = countTrailingZeros(bits);
             let idx = w * 32u + b;
-            if (settle_snap[img + idx] != S[idx]) { net = 1u; }
+            if (settle_snap[lidx(idx)] != S[idx]) { net = 1u; }
             bits = bits & (bits - 1u);
             if (bits == 0u) { break; }
         }
@@ -347,16 +349,15 @@ fn snap_net() -> u32 {
 }
 fn mark_dirty(idx: u32) {
     if (P.n_prune != 0u) {
-        let dbase = lane * P.dirty_stride;
         let w = idx / 32u;
         let bit = 1u << (idx % 32u);
-        let cur = prune_dirty[dbase + w];
+        let cur = prune_dirty[lidx(w)];
         if ((cur & bit) == 0u) {
-            prune_dirty[dbase + w] = cur | bit;
-            let len = prune_dirty[dbase + P.d_dirty_len];
+            prune_dirty[lidx(w)] = cur | bit;
+            let len = prune_dirty[lidx(P.d_dirty_len)];
             if (len < P.sig_stride) {
-                prune_dirty[dbase + P.d_dirty_list + len] = idx;
-                prune_dirty[dbase + P.d_dirty_len] = len + 1u;
+                prune_dirty[lidx(P.d_dirty_list + len)] = idx;
+                prune_dirty[lidx(P.d_dirty_len)] = len + 1u;
             }
         }
         round_changed = 1u;
@@ -398,24 +399,22 @@ const RESET_EDGE_NEGEDGE: u32 = 2u;
 const RESET_EDGE_ANY: u32 = 3u;
 
 fn edge_stride() -> u32 { return (P.n_sigs + 31u) / 32u; }
-fn edge_lane_base() -> u32 { return lane * edge_stride() * 2u; }
 fn edge_bit(sig: u32, unknown: bool) -> bool {
     let word = sig >> 5u;
     let bit = sig & 31u;
     let plane = select(0u, edge_stride(), unknown);
-    let base = edge_lane_base() + plane;
-    return (edge_state[base + word] & (1u << bit)) != 0u;
+    return (edge_state[lidx(plane + word)] & (1u << bit)) != 0u;
 }
 fn set_edge_bit(sig: u32, unknown: bool, value: bool) {
     let word = sig >> 5u;
     let bit = sig & 31u;
     let plane = select(0u, edge_stride(), unknown);
-    let base = edge_lane_base() + plane;
     let mask = 1u << bit;
+    let at = lidx(plane + word);
     if (value) {
-        edge_state[base + word] = edge_state[base + word] | mask;
+        edge_state[at] = edge_state[at] | mask;
     } else {
-        edge_state[base + word] = edge_state[base + word] & ~mask;
+        edge_state[at] = edge_state[at] & ~mask;
     }
 }
 fn scalar_known(sig: u32) -> bool {
@@ -557,13 +556,13 @@ fn apply_checks(global_cycle: u32) {
             let expected = commands[base + 4u] & commands[base + 5u];
             let actual = S[sig_off(signal) + word] & commands[base + 5u];
             if (actual != expected) {
-                let rec = lane * failure_stride() + 1u + fail_n * 6u;
-                failures[rec] = global_cycle;
-                failures[rec + 1u] = signal;
-                failures[rec + 2u] = word;
-                failures[rec + 3u] = expected;
-                failures[rec + 4u] = actual;
-                failures[rec + 5u] = commands[base + 5u];
+                let rec = 1u + fail_n * 6u;
+                failures[lidx(rec)] = global_cycle;
+                failures[lidx(rec + 1u)] = signal;
+                failures[lidx(rec + 2u)] = word;
+                failures[lidx(rec + 3u)] = expected;
+                failures[lidx(rec + 4u)] = actual;
+                failures[lidx(rec + 5u)] = commands[base + 5u];
                 fail_n = fail_n + 1u;
             }
         }
@@ -2666,43 +2665,45 @@ fn wmul_hi32(x: u32, y: u32) -> u32 {
 // rejects oversized compute kernels). Active blocks are collected into a
 // per-layer compressed list driven by the sparse dirty-word list, so settle
 // never scans all blocks or merges the full dirty bitmap per layer.
-fn wf_push_block(b: u32, dbase: u32) {
+fn wf_push_block(b: u32) {
     let aw = b / 32u;
     let abit = 1u << (b % 32u);
-    let prev = prune_dirty[dbase + P.d_active_seen + aw];
+    let seen = P.d_active_seen + aw;
+    let prev = prune_dirty[lidx(seen)];
     if ((prev & abit) != 0u) { return; }
-    prune_dirty[dbase + P.d_active_seen + aw] = prev | abit;
+    prune_dirty[lidx(seen)] = prev | abit;
     let l = tables[P.t_block_layer + b];
     let off = tables[P.t_layer_off + l];
     let hi = tables[P.t_layer_off + l + 1u];
-    let n = prune_dirty[dbase + P.d_layer_len + l];
+    let ll = P.d_layer_len + l;
+    let n = prune_dirty[lidx(ll)];
     if (off + n < hi) {
-        prune_dirty[dbase + P.d_layer_blocks + off + n] = b;
-        prune_dirty[dbase + P.d_layer_len + l] = n + 1u;
+        prune_dirty[lidx(P.d_layer_blocks + off + n)] = b;
+        prune_dirty[lidx(ll)] = n + 1u;
     }
 }
 
-fn wf_drain_events(cursor: u32, dbase: u32) -> u32 {
-    let len = prune_dirty[dbase + P.d_dirty_len];
+fn wf_drain_events(cursor: u32) -> u32 {
+    let len = prune_dirty[lidx(P.d_dirty_len)];
     var cur = cursor;
     loop {
         if (cur >= len) { break; }
-        let pw = prune_dirty[dbase + P.d_dirty_list + cur];
+        let pw = prune_dirty[lidx(P.d_dirty_list + cur)];
         cur = cur + 1u;
         let r0 = tables[P.t_word_readers_offs + pw];
         let r1 = tables[P.t_word_readers_offs + pw + 1u];
         for (var r: u32 = r0; r < r1; r = r + 1u) {
-            wf_push_block(tables[P.t_word_readers + r], dbase);
+            wf_push_block(tables[P.t_word_readers + r]);
         }
     }
     return cur;
 }
 
-fn wf_run_layer(layer: u32, dbase: u32) -> u32 {
+fn wf_run_layer(layer: u32) -> u32 {
     let off = tables[P.t_layer_off + layer];
-    let n = prune_dirty[dbase + P.d_layer_len + layer];
+    let n = prune_dirty[lidx(P.d_layer_len + layer)];
     for (var i: u32 = 0u; i < n; i = i + 1u) {
-        let rc = run_block(prune_dirty[dbase + P.d_layer_blocks + off + i]);
+        let rc = run_block(prune_dirty[lidx(P.d_layer_blocks + off + i)]);
         if (rc != ST_OK) { return rc; }
     }
     return ST_OK;
@@ -2714,8 +2715,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (lane >= P.n_lanes) {
         return;
     }
-    let li0 = lane * 3u;
-    if (lane_info[li0] != ST_OK) {
+    if (lane_info[lidx(0)] != ST_OK) {
         return;
     }
     changed = 0u;
@@ -2723,12 +2723,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     nba_len = 0u;
     overflow = 0u;
     fault_pc = 0u;
-    fail_n = failures[lane * failure_stride()];
+    fail_n = failures[lidx(0)];
 
     // Stage the lane's initial image in; from here on every read is private.
-    let img = lane * P.sig_stride;
     for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
-        S[i] = sigs[img + i];
+        S[i] = sigs[lidx(i)];
     }
     for (var r: u32 = 0u; r < P.n_regs; r = r + 1u) {
         R[r] = 0u;
@@ -2738,7 +2737,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (four() != 0u) {
         for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
-            SX[i] = sigs_xz[img + i];
+            SX[i] = sigs_xz[lidx(i)];
         }
         for (var r: u32 = 0u; r < P.n_regs; r = r + 1u) {
             RX[r] = 0u;
@@ -2752,9 +2751,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    var status: u32 = lane_info[li0];
-    var fault: u32 = lane_info[li0 + 1u];
-    var cycles: u32 = lane_info[li0 + 2u];
+    var status: u32 = lane_info[lidx(0)];
+    var fault: u32 = lane_info[lidx(1)];
+    var cycles: u32 = lane_info[lidx(2)];
     var fault_cycle: u32 = cycles;
 
     for (var c: u32 = 0u; c < P.n_cycles; c = c + 1u) {
@@ -2790,11 +2789,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // clear-then-rewrite block fires mark_dirty twice per execution
             // but leaves the net plane unchanged, so event side-effects
             // cannot drive the fixed point. Mirrors the refcpu oracle.
-            let dbase = lane * P.dirty_stride;
             // Pre-settle writes already populated the dirty bitmap + sparse
             // list via mark_dirty; clear only snap-touched before pass 0.
             for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
-                prune_dirty[dbase + 2u * P.dirty_words + w] = 0u;
+                prune_dirty[lidx(2u * P.dirty_words + w)] = 0u;
             }
             var has_cyc = 0u;
             let cyc_words = (P.n_blocks + 31u) / 32u;
@@ -2808,14 +2806,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 round = round + 1u;
                 if (round > P.max_settle) { break; }
                 for (var w: u32 = 0u; w < P.active_seen_words; w = w + 1u) {
-                    prune_dirty[dbase + P.d_active_seen + w] = 0u;
+                    prune_dirty[lidx(P.d_active_seen + w)] = 0u;
                 }
                 for (var l: u32 = 0u; l < P.max_comb_layer; l = l + 1u) {
-                    prune_dirty[dbase + P.d_layer_len + l] = 0u;
+                    prune_dirty[lidx(P.d_layer_len + l)] = 0u;
                 }
                 if (first) {
                     for (var li: u32 = tables[P.t_layer_off]; li < tables[P.t_layer_off + acyc_end]; li = li + 1u) {
-                        wf_push_block(tables[P.t_layer_blocks + li], dbase);
+                        wf_push_block(tables[P.t_layer_blocks + li]);
                     }
                 }
                 for (var w: u32 = 0u; w < P.active_seen_words; w = w + 1u) {
@@ -2823,14 +2821,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     loop {
                         if (dbits == 0u) { break; }
                         let b = w * 32u + countTrailingZeros(dbits);
-                        wf_push_block(b, dbase);
+                        wf_push_block(b);
                         dbits = dbits & (dbits - 1u);
                     }
                 }
                 var cursor = 0u;
                 for (var layer: u32 = 0u; layer < acyc_end; layer = layer + 1u) {
-                    cursor = wf_drain_events(cursor, dbase);
-                    let rc = wf_run_layer(layer, dbase);
+                    cursor = wf_drain_events(cursor);
+                    let rc = wf_run_layer(layer);
                     if (rc != ST_OK) {
                         status = rc;
                         fault = fault_pc;
@@ -2873,14 +2871,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             // Only bitmaps and length counters need clearing (see shader_mem).
             for (var w: u32 = 0u; w < 2u * P.dirty_words; w = w + 1u) {
-                prune_dirty[dbase + w] = 0u;
+                prune_dirty[lidx(w)] = 0u;
             }
-            prune_dirty[dbase + P.d_dirty_len] = 0u;
+            prune_dirty[lidx(P.d_dirty_len)] = 0u;
             for (var w: u32 = 0u; w < P.active_seen_words; w = w + 1u) {
-                prune_dirty[dbase + P.d_active_seen + w] = 0u;
+                prune_dirty[lidx(P.d_active_seen + w)] = 0u;
             }
             for (var l: u32 = 0u; l < P.max_comb_layer; l = l + 1u) {
-                prune_dirty[dbase + P.d_layer_len + l] = 0u;
+                prune_dirty[lidx(P.d_layer_len + l)] = 0u;
             }
 
         } else {
@@ -2892,11 +2890,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let n_comb_eff = select(P.n_blocks - P.n_clocked, P.n_comb, P.n_comb != 0u);
         for (var it: u32 = 0u; it < P.max_settle; it = it + 1u) {
             changed = 0u;
-            let sbase = lane * P.sig_stride * 2u;
-            let xbase = sbase + P.sig_stride;
             for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
-                settle_snap[sbase + i] = S[i];
-                settle_snap[xbase + i] = SX[i];
+                settle_snap[lidx(i)] = S[i];
+                settle_snap[lidx(P.sig_stride + i)] = SX[i];
             }
             for (var idx: u32 = 0u; idx < n_comb_eff; idx = idx + 1u) {
                 let k = select(P.n_clocked + idx, settle_order[idx], P.n_comb != 0u);
@@ -2913,7 +2909,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             changed = 0u;
             for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
-                if (settle_snap[sbase + i] != S[i] || settle_snap[xbase + i] != SX[i]) {
+                if (settle_snap[lidx(i)] != S[i] || settle_snap[lidx(P.sig_stride + i)] != SX[i]) {
                     changed = 1u;
                     break;
                 }
@@ -2944,16 +2940,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
-        sigs[img + i] = S[i];
+        sigs[lidx(i)] = S[i];
     }
     if (four() != 0u) {
         for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
-            sigs_xz[img + i] = SX[i];
+            sigs_xz[lidx(i)] = SX[i];
         }
     }
 
-    failures[lane * failure_stride()] = fail_n;
-    lane_info[li0] = status;
-    lane_info[li0 + 1u] = fault;
-    lane_info[li0 + 2u] = cycles;
+    failures[lidx(0)] = fail_n;
+    lane_info[lidx(0)] = status;
+    lane_info[lidx(1)] = fault;
+    lane_info[lidx(2)] = cycles;
 }

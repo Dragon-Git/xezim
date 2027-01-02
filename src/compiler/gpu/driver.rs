@@ -596,9 +596,13 @@ pub fn run_batch_with_commands_and_workgroup(
     if lanes == 0 || cycles == 0 || chunk_cycles == 0 {
         return Err(GpuError::Empty("zero lanes, cycles, or chunk cycles"));
     }
-    if lanes > DEFAULT_MAX_LANES {
+    let max_lanes = std::env::var("XEZIM_MAX_LANES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(DEFAULT_MAX_LANES);
+    if lanes > max_lanes {
         return Err(GpuError::Limits(format!(
-            "{lanes} lanes exceed the batch default of {DEFAULT_MAX_LANES} lanes"
+            "{lanes} lanes exceed the batch limit of {max_lanes} lanes"
         )));
     }
     if cycles > MAX_BATCH_CYCLES {
@@ -816,13 +820,19 @@ pub fn run_batch_with_commands_and_workgroup(
     }
     // Unknown-mask plane mirrors. Two-state: every plane stays a one-word zero
     // dummy bound to the matching binding; the per-lane arrays below are empty.
+    let nl = lanes as usize;
     let mut sig_xz_image: Vec<u32> = Vec::new();
     if program.four_state {
-        sig_xz_image = vec![0u32; lanes as usize * program.sig_xz_stride() as usize];
-        for lane in 0..lanes as usize {
-            let base = lane * program.sig_xz_stride() as usize;
-            sig_xz_image[base..base + program.sig_xz_init.len()]
-                .copy_from_slice(&program.sig_xz_init);
+        // Lane-fastest layout: word i of lane l at i * nl + l. The mask init
+        // image is lane-independent, so each word repeats `nl` times.
+        let xz_stride = program.sig_xz_stride() as usize;
+        sig_xz_image = vec![0u32; nl * xz_stride];
+        let n = program.sig_xz_init.len().min(xz_stride);
+        for i in 0..n {
+            let v = program.sig_xz_init[i];
+            if v != 0 {
+                sig_xz_image[i * nl..(i + 1) * nl].fill(v);
+            }
         }
     }
 
@@ -1018,16 +1028,20 @@ pub fn run_batch_with_commands_and_workgroup(
     let block_buf = buf("xezim-blocks", &blocks);
 
     // Lane state lives in one buffer that survives across chunks.
-    let mut sig_image = vec![0u32; lanes as usize * sig_stride as usize];
-    for (lane, image) in init.iter().enumerate().take(lanes as usize) {
-        let n = image.len().min(sig_stride as usize);
-        let base = lane * sig_stride as usize;
-        sig_image[base..base + n].copy_from_slice(&image[..n]);
+    // Per-lane arrays are stored lane-fastest: word `i` of lane `l` lives at
+    // `i * nl + l`, so a warp's 32 lanes touch adjacent words (coalesced
+    // transactions). The kernel mirrors this layout via `lidx(i)`.
+    let ss = sig_stride as usize;
+    let mut sig_image = vec![0u32; nl * ss];
+    for (lane, image) in init.iter().enumerate().take(nl) {
+        let n = image.len().min(ss);
+        for (i, &v) in image[..n].iter().enumerate() {
+            sig_image[i * nl + lane] = v;
+        }
     }
     // Apply each signal's per-word width mask so a lane started from a wide
     // literal still begins in-domain: top word masked, higher words cleared.
-    for lane in 0..lanes as usize {
-        let base = lane * sig_stride as usize;
+    for lane in 0..nl {
         for meta in &program.signals {
             for word in 0..meta.words {
                 let live = meta.width - (meta.words - 1) * 32;
@@ -1038,8 +1052,8 @@ pub fn run_batch_with_commands_and_workgroup(
                 } else {
                     (1u32 << live) - 1
                 };
-                let idx = base + (meta.offset + word) as usize;
-                sig_image[idx] &= mask;
+                let idx = (meta.offset + word) as usize;
+                sig_image[idx * nl + lane] &= mask;
             }
         }
     }
@@ -1048,26 +1062,24 @@ pub fn run_batch_with_commands_and_workgroup(
     // lane has a known-LSB plane followed by an X/Z-history plane, allowing
     // X->0/X->1 transitions to follow Verilog edge semantics.
     let edge_plane_words = (edge_words / 2) as usize;
-    let mut edge_image = vec![0u32; lanes as usize * edge_words as usize];
+    let mut edge_image = vec![0u32; nl * edge_words as usize];
     if event_mode {
-        for lane in 0..lanes as usize {
-            let sig_base = lane * sig_stride as usize;
-            let edge_base = lane * edge_words as usize;
+        for lane in 0..nl {
             for sig in 0..n_sigs as usize {
                 let meta = &program.signals[sig];
                 let offset = meta.offset as usize;
                 let unknown = program.four_state
                     && sig_xz_image
-                        .get(sig_base + offset)
+                        .get(offset * nl + lane)
                         .copied()
                         .unwrap_or(0)
                         != 0;
                 let word = sig >> 5;
                 let bit = 1u32 << (sig & 31);
                 if unknown {
-                    edge_image[edge_base + edge_plane_words + word] |= bit;
-                } else if (sig_image[sig_base + offset] & 1) != 0 {
-                    edge_image[edge_base + word] |= bit;
+                    edge_image[(edge_plane_words + word) * nl + lane] |= bit;
+                } else if (sig_image[offset * nl + lane] & 1) != 0 {
+                    edge_image[word * nl + lane] |= bit;
                 }
             }
         }
@@ -1174,8 +1186,12 @@ pub fn run_batch_with_commands_and_workgroup(
     // (0xFFFFFFFF = page untouched) followed by the count.
     let mut ram_tables_init: Vec<u32> = Vec::new();
     if ram_pages > 0 {
-        ram_tables_init = vec![0xFFFF_FFFFu32; lanes as usize * ram_pages as usize];
-        ram_tables_init.resize(lanes as usize * (ram_pages as usize + 1), 0);
+        // Lane-fastest page table: entry e of lane l at e * nl + l. Every
+        // lane's slot entries start empty (0xFFFFFFFF) and its count starts 0,
+        // so the transposed init is just `ram_pages` all-ones rows then one
+        // zero row.
+        ram_tables_init = vec![0xFFFF_FFFFu32; nl * ram_pages as usize];
+        ram_tables_init.resize(nl * (ram_pages as usize + 1), 0);
     }
     let ram_tables_buf = buf(
         "xezim-ram-tables",
@@ -1709,61 +1725,81 @@ pub fn run_batch_with_commands_and_workgroup(
         .get_mapped_range()
         .map_err(|e| GpuError::Device(format!("get_mapped_range: {e:?}")))?;
     let words: &[u32] = bytemuck::cast_slice(&mapped);
-    let signals = words[..sig_image.len()].to_vec();
+    // Device state is linearized lane-fastest; un-transpose into the
+    // lane-major host `BatchResult` view.
+    let untranspose = |raw: &[u32], words_per_lane: usize| -> Vec<u32> {
+        let mut out = vec![0u32; nl * words_per_lane];
+        for i in 0..words_per_lane {
+            let row = &raw[i * nl..(i + 1) * nl];
+            for lane in 0..nl {
+                out[lane * words_per_lane + i] = row[lane];
+            }
+        }
+        out
+    };
+    let signals = untranspose(&words[..sig_image.len()], ss);
     let mut pos = sig_image.len();
     let info = &words[pos..pos + info_words.len()];
     pos += info_words.len();
     let failure_words = &words[pos..pos + failure_image.len()];
     pos += failure_image.len();
     let signals_xz = if program.four_state {
-        let v = words[pos..pos + sig_xz_image.len()].to_vec();
+        let v = untranspose(
+            &words[pos..pos + sig_xz_image.len()],
+            program.sig_xz_stride() as usize,
+        );
         pos += sig_xz_image.len();
         Some(v)
     } else {
         None
     };
     let ram_pool = if ram_pool_bytes > 0 {
-        let n = lanes as usize * ram_pool_stride as usize;
-        let v = words[pos..pos + n].to_vec();
-        pos += n;
+        let v = untranspose(
+            &words[pos..pos + nl * ram_pool_stride as usize],
+            ram_pool_stride as usize,
+        );
+        pos += nl * ram_pool_stride as usize;
         v
     } else {
         Vec::new()
     };
     let ram_pool_xz = if ram_pool_xz_bytes > 0 {
-        let n = lanes as usize * ram_pool_stride as usize;
-        let v = words[pos..pos + n].to_vec();
-        pos += n;
+        let v = untranspose(
+            &words[pos..pos + nl * ram_pool_stride as usize],
+            ram_pool_stride as usize,
+        );
+        pos += nl * ram_pool_stride as usize;
         Some(v)
     } else {
         None
     };
     let ram_tables = if ram_tables_bytes > 0 {
-        let n = lanes as usize * (ram_pages as usize + 1);
-        words[pos..pos + n].to_vec()
+        let entries = ram_pages as usize + 1;
+        untranspose(&words[pos..pos + nl * entries], entries)
     } else {
         Vec::new()
     };
     let mut outcomes = Vec::with_capacity(lanes as usize);
     let mut check_failures: Vec<Vec<CheckFailure>> = Vec::with_capacity(lanes as usize);
-    for lane in 0..lanes as usize {
+    for lane in 0..nl {
+        // Lane info and failure records are stored lane-fastest too.
         outcomes.push(LaneOutcome {
-            status: info[lane * 3],
-            fault_pc: info[lane * 3 + 1],
-            cycles: info[lane * 3 + 2],
+            status: info[lane],
+            fault_pc: info[nl + lane],
+            cycles: info[2 * nl + lane],
         });
-        let base = lane * failure_stride as usize;
-        let count = failure_words[base] as usize;
+        let count = failure_words[lane] as usize;
         let mut lane_failures = Vec::with_capacity(count);
         for index in 0..count {
-            let record = base + 1 + index * FAILURE_WORDS as usize;
+            let record = 1 + index * FAILURE_WORDS as usize;
+            let f = |k: usize| failure_words[(record + k) * nl + lane];
             lane_failures.push(CheckFailure {
-                cycle: failure_words[record],
-                signal: failure_words[record + 1],
-                word: failure_words[record + 2],
-                expected: failure_words[record + 3],
-                actual: failure_words[record + 4],
-                mask: failure_words[record + 5],
+                cycle: f(0),
+                signal: f(1),
+                word: f(2),
+                expected: f(3),
+                actual: f(4),
+                mask: f(5),
             });
         }
         check_failures.push(lane_failures);
