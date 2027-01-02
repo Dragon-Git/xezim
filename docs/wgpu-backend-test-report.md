@@ -1222,6 +1222,68 @@ status=0 stop_cycle=20000, refcpu 0.563 ms/cycle; 8/64-lane probes
 4.104/4.313 s. Tests: 113/113 differential (new 8192-lane per-lane
 independence test across both placements) and 295/295 lib unit tests pass.
 
+### 2.4.18 Scaling audit: why 16384 lanes is not 2x 8192, and remaining architectural limits
+
+**Measured steady-state GPU throughput** (readback-time slope between 100 and 400
+cycles, which cancels the fixed host upload/readback cost):
+
+| lanes | steady M lane-cycles/s | notes |
+|---|---|---|
+| 2048 | 0.45 | latency-limited |
+| 4096 | 0.85 | |
+| 8192 | 1.26 | |
+| 12288 | 1.31 | plateau |
+| 16384 | 1.04 | 21% below plateau |
+
+A 1200-cycle sustained run reproduces the same shape: 8192 reaches ~1.5 M
+(short-run variance 1.26-1.55 M), while 16384 stays at ~1.15 M. The device
+saturates between 8192 and 12288 lanes, so doubling lanes cannot double
+throughput: each lane is one serial scalar thread with dependent storage
+loads, and the 16-core GPU already hides the memory latency at ~8K threads
+(16 warps/core). The 16384 shortfall is a per-lane efficiency loss, not a
+lane-count limit.
+
+**Layout experiment (reverted).** A warp-blocked layout (`((lane>>s)*words+i)<<s | (lane&mask)`,
+each 32-lane warp owning a contiguous plane image) was implemented and
+measured both with a runtime shift (12-35% slower at 4096-16384) and with the
+shift baked into the shader at pipeline creation like `four_state` (still
+5-17% slower than the plane-global lane-fastest layout: 8192 1.06 vs 1.26 M,
+16384 1.03 vs 1.04 M). The extra address arithmetic costs more than any
+per-warp locality gain, and cross-warp co-access of the same word index in
+the plane-global layout is a contiguous 64 KiB stream. Reverted; the layout
+is not the limiter.
+
+**Benchmark validity.** The throughput probe seeded only lane 0 with the real
+Ibex init. Added `XEZIM_TP_FULL_INIT=1` to clone the init image into every
+lane; measured throughput is within 3% of the lane-0-only probe (4096 0.70 vs
+0.71, 8192 1.05 vs 1.03, 16384 0.88 vs 0.88 M), so the probe reflects real
+per-lane work.
+
+**Remaining architectural issues (audited):**
+
+1. **Per-lane footprint 371 KiB** drives the 16384 device image to ~6.1 GiB
+   (3.0 GiB at 8192) on a 16 GiB unified-memory host. Breakdown: NBA queue
+   119 KiB (459 entries x 65 words), wide register bank 79.5 KiB
+   (`num_regs 621 x reg_words 32`), RAM pool 64 KiB (16 pages), prune/dirty
+   41 KiB, signals 32 KiB, settle shadow 32 KiB. Ibex's `reg_words=32` comes
+   from two real 1024-bit signals (signal width histogram peaks at 1/12/32/64
+   bits with max 1024), and both the wide bank and NBA stride are sized for
+   the global max width. Memory pressure/working-set cost is the main
+   suspected cause of the 16384 efficiency drop; compacting the wide bank
+   and NBA to per-width storage (or sizing the RAM quota per design) would
+   cut ~2.5-3 GiB at 16384, likely restoring the plateau.
+2. **Throughput ceiling is instruction/issue-bound**: ~1.3 M lane-cycles/s on
+   16 cores. Raising it requires fewer executed instructions or storage ops
+   per lane-cycle (peephole already cut 13.7%), or wider-SIMD packing with
+   block-level compilation, not more lanes.
+3. **Fixed host cost ~1.9 s per batch at 16384** (upload 0.58 s + readback
+   copy/untranspose ~1.3 s). It is 12% of a 1000-cycle probe but <1% of a
+   realistic 20000-cycle run; pipelining readback with the next batch would
+   hide it for short batches.
+4. **Single-instance latency ~4 ms/cycle** is unchanged by batch scaling: a
+   single thread's serial dependent-load chain; workgroup-cooperative block
+   execution remains the only large lever there.
+
 
 ## 3. Correctness evidence
 

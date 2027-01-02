@@ -288,16 +288,18 @@ fn main() {
         })
         .filter(|v: &Vec<u32>| !v.is_empty())
         .unwrap_or_else(|| vec![8, 64]);
+    // XEZIM_TP_FULL_INIT seeds every lane with the same real Ibex init image
+    // (instead of only lane 0); it measures genuinely identical per-lane work.
+    let tp_full_init = std::env::var_os("XEZIM_TP_FULL_INIT").is_some();
     for lanes in tp_lanes {
+        let inits: Vec<Vec<u32>> = if tp_full_init {
+            vec![init.clone(); lanes as usize]
+        } else {
+            vec![init.clone()]
+        };
         let t = Instant::now();
         let (batch, _info) = design
-            .run_batch_with(
-                &[init.clone()],
-                lanes,
-                tp_cycles,
-                500,
-                placement,
-            )
+            .run_batch_with(&inits, lanes, tp_cycles, 500, placement)
             .expect("gpu batch");
         let dt = t.elapsed();
         let lane_cycles = lanes as f64 * tp_cycles as f64;
