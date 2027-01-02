@@ -6598,3 +6598,36 @@ fn sparse_ram_within_quota_succeeds_on_large_ram() {
     assert_eq!(batch.lane_signals(0), reference.signals);
     assert_eq!(batch.lane_mem(0), reference.mem);
 }
+
+/// A batch well past the old 4096-lane default keeps every lane independent
+/// and maps each lane's image through the transposed device layout correctly.
+#[test]
+fn high_lane_batch_keeps_lanes_independent_past_old_cap() {
+    // sig1 <- sig0 ^ 0x5A in a comb block (acyclic: reads sig0, writes sig1).
+    let insns = vec![
+        ir::Insn::new(ir::Op::LoadSig, [0, 0, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [1, 0x5A, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Xor, [2, 0, 1, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [1, 2, 0xFF, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
+    ];
+    let signals = vec![ir::Signal::new(8, false), ir::Signal::new(8, false)];
+    let program = direct_program(signals, 3, insns, Vec::new());
+    let lanes = 8192u32;
+    let inits: Vec<Vec<u32>> = (0..lanes).map(|l| vec![l & 0xFF, 0]).collect();
+    for placement in [driver::Placement::Private, driver::Placement::Memory] {
+        let (batch, _info) = driver::run_batch_with(&program, &inits, lanes, 2, 2, placement)
+            .expect("high-lane batch");
+        assert_eq!(batch.lanes.len(), lanes as usize);
+        for l in 0..lanes as usize {
+            assert_eq!(
+                batch.lanes[l].status,
+                refcpu::ST_OK,
+                "lane {l} status on {placement:?}"
+            );
+            let s = batch.lane_signals(l);
+            assert_eq!(s[0], l as u32 & 0xFF, "lane {l} input copy on {placement:?}");
+            assert_eq!(s[1], (l as u32 & 0xFF) ^ 0x5A, "lane {l} output on {placement:?}");
+        }
+    }
+}

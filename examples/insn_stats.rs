@@ -124,6 +124,13 @@ fn main() {
             seg.base, seg.count, seg.width, seg.mask
         );
     }
+    let mut wmax = 0u32;
+    let mut wh: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+    for s in &program.signals {
+        wmax = wmax.max(s.width);
+        *wh.entry(s.width).or_default() += 1;
+    }
+    println!("signal max width = {wmax}; histogram = {wh:?}");
 
     let mut op_hist: HashMap<String, u64> = HashMap::new();
     let mut pair_hist: HashMap<(String, String), u64> = HashMap::new();

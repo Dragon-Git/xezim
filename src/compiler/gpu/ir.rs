@@ -42,15 +42,20 @@ pub const RAM_PAGE_WORDS: u32 = 1 << RAM_PAGE_SHIFT;
 pub const RAM_QUOTA_PAGES: u32 = 16;
 
 /// Maximum number of lanes the host will allocate in one batch by default.
-/// The actual limit is further bounded by adapter buffer limits.
-pub const DEFAULT_MAX_LANES: u32 = 4096;
+/// The actual limit is further bounded by adapter buffer limits. Raised to
+/// 16384 now that the sparse page table and lane-fastest layout keep device
+/// and host images linear in lanes; the host word budget below still bounds
+/// total batch size.
+pub const DEFAULT_MAX_LANES: u32 = 16384;
 /// Upper bound on requested cycles in one host dispatch. It limits both the
 /// interpreter loop and accidental long workloads; chunks still control dispatch
 /// frequency.
 pub const MAX_BATCH_CYCLES: u32 = 1 << 24;
 /// Host-side per-batch `u32` word budget: per-lane signal/RAM images plus
-/// immutable program pools. Device buffers have separate adapter-limit checks.
-pub const HOST_BATCH_WORDS: u64 = 256 << 20;
+/// immutable program pools (2 GiB). Device buffers have separate
+/// adapter-limit checks; a batch above this budget is refused before any
+/// adapter work unless `XEZIM_HOST_BATCH_WORDS` overrides it.
+pub const HOST_BATCH_WORDS: u64 = 512 << 20;
 /// Private-memory bound in the kernel: `array<u32, MAX_SIGS>`.
 pub const MAX_SIGS: u32 = 512;
 /// Private-memory bound in the kernel: `array<u32, MAX_REGS>`.

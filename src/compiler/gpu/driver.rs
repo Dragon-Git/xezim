@@ -23,7 +23,7 @@ use super::commands::{CheckFailure, Command};
 use super::ir::{
     Block, DEFAULT_MAX_LANES, HOST_BATCH_WORDS, INSN_WORDS, MAX_BATCH_CYCLES, NBA_CAP,
     MAX_REGS, MAX_SIG_WORDS, MAX_SIGS, MAX_WIDTH, PRIVATE_NBA_WORDS, PRIVATE_SIG_WORDS,
-    PRIVATE_WREG_WORDS, Program,
+    PRIVATE_WREG_WORDS, Program, RAM_PAGE_WORDS,
 };
 use super::Design;
 
@@ -375,13 +375,15 @@ pub struct BatchResult {
     /// page untouched, reads come from the init image) followed by the lane's
     /// allocated-page count.
     pub ram_tables: Vec<u32>,
-    /// Page-pool readback: `lanes * ram_pool_stride` words.
+    /// Page-pool readback: `lanes * ram_pool_stride` words, trimmed to the
+    /// pages at least one lane allocated (slots never written read as zero).
     pub ram_pool: Vec<u32>,
     /// Logical RAM pages per lane (`Program::ram_pages`).
     pub ram_pages: u32,
     /// Per-lane pool page quota in force (`Program::ram_quota`).
     pub ram_quota: u32,
-    /// Pool words backing one lane (`ram_quota * RAM_PAGE_WORDS`).
+    /// Pool words stored per lane in [`BatchResult::ram_pool`]: only the
+    /// allocated pages (`<= Program::ram_pool_stride()`).
     pub ram_pool_stride: u32,
     /// Checker failures recorded for each lane, in command order.
     pub check_failures: Vec<Vec<CheckFailure>>,
@@ -438,6 +440,9 @@ impl BatchResult {
                 continue;
             }
             let src = lane * stride + slot as usize * page_words;
+            if src + len > pool.len() {
+                continue;
+            }
             dense[dst..dst + len].copy_from_slice(&pool[src..src + len]);
         }
         dense
@@ -1011,6 +1016,11 @@ pub fn run_batch_with_commands_and_workgroup(
     let pipeline = &cached.pipeline;
     let pipeline_time = pipeline_start.elapsed();
 
+    // Capture device-side failures (OOM, validation, internal) instead of
+    // letting a failed allocation/submission surface as stale buffer contents.
+    let scope_oom = g.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let scope_val = g.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope_int = g.device.push_error_scope(wgpu::ErrorFilter::Internal);
     let upload_start = Instant::now();
     use wgpu::util::DeviceExt;
     let buf = |label: &str, data: &[u32]| {
@@ -1033,27 +1043,52 @@ pub fn run_batch_with_commands_and_workgroup(
     // transactions). The kernel mirrors this layout via `lidx(i)`.
     let ss = sig_stride as usize;
     let mut sig_image = vec![0u32; nl * ss];
-    for (lane, image) in init.iter().enumerate().take(nl) {
-        let n = image.len().min(ss);
-        for (i, &v) in image[..n].iter().enumerate() {
-            sig_image[i * nl + lane] = v;
+    // Fill lane blocks of 32: each word write is one contiguous 128-byte line
+    // while each lane's init image is still read sequentially.
+    let provided = init.len().min(nl);
+    let mut lane0 = 0usize;
+    while lane0 < provided {
+        let lane1 = (lane0 + 32).min(provided);
+        let rows = lane1 - lane0;
+        let common = init[lane0..lane1]
+            .iter()
+            .map(|img| img.len().min(ss))
+            .min()
+            .unwrap_or(0);
+        for i in 0..common {
+            let base = i * nl + lane0;
+            for k in 0..rows {
+                sig_image[base + k] = init[lane0 + k][i];
+            }
         }
+        for k in 0..rows {
+            let image = &init[lane0 + k];
+            let len = image.len().min(ss);
+            for i in common..len {
+                sig_image[i * nl + lane0 + k] = image[i];
+            }
+        }
+        lane0 = lane1;
     }
     // Apply each signal's per-word width mask so a lane started from a wide
     // literal still begins in-domain: top word masked, higher words cleared.
-    for lane in 0..nl {
-        for meta in &program.signals {
-            for word in 0..meta.words {
-                let live = meta.width - (meta.words - 1) * 32;
-                let mask = if word + 1 < meta.words {
-                    u32::MAX
-                } else if live >= 32 {
-                    u32::MAX
-                } else {
-                    (1u32 << live) - 1
-                };
-                let idx = (meta.offset + word) as usize;
-                sig_image[idx * nl + lane] &= mask;
+    // Rows are lane-contiguous in the transposed image, so each non-trivial
+    // mask is one contiguous sweep instead of per-lane scattered writes.
+    for meta in &program.signals {
+        for word in 0..meta.words {
+            let live = meta.width - (meta.words - 1) * 32;
+            let mask = if word + 1 < meta.words {
+                u32::MAX
+            } else if live >= 32 {
+                u32::MAX
+            } else {
+                (1u32 << live) - 1
+            };
+            if mask != u32::MAX {
+                let row = (meta.offset + word) as usize * nl;
+                for v in &mut sig_image[row..row + nl] {
+                    *v &= mask;
+                }
             }
         }
     }
@@ -1644,14 +1679,67 @@ pub fn run_batch_with_commands_and_workgroup(
     } else {
         0
     };
-    let ram_pool_bytes = lanes as u64 * ram_pool_stride as u64 * 4;
-    let ram_pool_xz_bytes = if program.four_state {
-        ram_pool_bytes
+    let ram_tables_bytes = if ram_pages > 0 {
+        lanes as u64 * (ram_pages as u64 + 1) * 4
     } else {
         0
     };
-    let ram_tables_bytes = if ram_pages > 0 {
-        lanes as u64 * (ram_pages as u64 + 1) * 4
+    // Phase A: pull the page table first (small) so the pool copy can be
+    // limited to pages that at least one lane allocated. Slots are allocated
+    // sequentially from 0 and untouched slots are zero on device, so copying
+    // only the first `used_pool_stride` words per lane is lossless.
+    let ram_tables_raw: Vec<u32> = if ram_tables_bytes > 0 {
+        let tstage = g.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("xezim-readback-tables"),
+            size: ram_tables_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = g
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("xezim-gpu-readback-tables"),
+            });
+        enc.copy_buffer_to_buffer(&ram_tables_buf, 0, &tstage, 0, ram_tables_bytes);
+        g.queue.submit(Some(enc.finish()));
+        let slice = tstage.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        g.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| GpuError::Device(format!("device poll: {e:?}")))?;
+        rx.recv()
+            .map_err(|e| GpuError::Device(format!("map_async channel: {e}")))?
+            .map_err(|e| GpuError::Device(format!("map_async: {e:?}")))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| GpuError::Device(format!("get_mapped_range: {e:?}")))?;
+        let v: Vec<u32> = bytemuck::cast_slice(&mapped).to_vec();
+        drop(mapped);
+        tstage.unmap();
+        v
+    } else {
+        Vec::new()
+    };
+    let max_used_pages = if ram_pages > 0 {
+        let counts =
+            &ram_tables_raw[ram_pages as usize * nl..(ram_pages as usize + 1) * nl];
+        counts
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .min(ram_quota)
+    } else {
+        0
+    };
+    let used_pool_stride = (max_used_pages as usize * RAM_PAGE_WORDS as usize)
+        .min(ram_pool_stride as usize);
+    let ram_pool_bytes = nl as u64 * used_pool_stride as u64 * 4;
+    let ram_pool_xz_bytes = if program.four_state {
+        ram_pool_bytes
     } else {
         0
     };
@@ -1662,8 +1750,7 @@ pub fn run_batch_with_commands_and_workgroup(
             + failure_bytes
             + sig_xz_bytes
             + ram_pool_bytes
-            + ram_pool_xz_bytes
-            + ram_tables_bytes,
+            + ram_pool_xz_bytes,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -1684,7 +1771,8 @@ pub fn run_batch_with_commands_and_workgroup(
         off += sig_xz_bytes;
     }
     if ram_pool_bytes > 0 {
-        // Pool region only: the shared init image is already on the host.
+        // Used pool prefix only: shared init is already on the host and the
+        // untouched pool suffix is zero on device.
         enc.copy_buffer_to_buffer(
             &mem_buf,
             program.mem_stride as u64 * 4,
@@ -1703,9 +1791,6 @@ pub fn run_batch_with_commands_and_workgroup(
             ram_pool_xz_bytes,
         );
         off += ram_pool_xz_bytes;
-    }
-    if ram_tables_bytes > 0 {
-        enc.copy_buffer_to_buffer(&ram_tables_buf, 0, &stage, off, ram_tables_bytes);
     }
     g.queue.submit(Some(enc.finish()));
 
@@ -1726,14 +1811,26 @@ pub fn run_batch_with_commands_and_workgroup(
         .map_err(|e| GpuError::Device(format!("get_mapped_range: {e:?}")))?;
     let words: &[u32] = bytemuck::cast_slice(&mapped);
     // Device state is linearized lane-fastest; un-transpose into the
-    // lane-major host `BatchResult` view.
+    // lane-major host `BatchResult` view. 32x32 tiles keep both the strided
+    // source rows and the strided destination rows cache-resident.
     let untranspose = |raw: &[u32], words_per_lane: usize| -> Vec<u32> {
+        const TILE: usize = 32;
         let mut out = vec![0u32; nl * words_per_lane];
-        for i in 0..words_per_lane {
-            let row = &raw[i * nl..(i + 1) * nl];
-            for lane in 0..nl {
-                out[lane * words_per_lane + i] = row[lane];
+        let mut w0 = 0usize;
+        while w0 < words_per_lane {
+            let w1 = (w0 + TILE).min(words_per_lane);
+            let mut l0 = 0usize;
+            while l0 < nl {
+                let l1 = (l0 + TILE).min(nl);
+                for w in w0..w1 {
+                    let src = &raw[w * nl + l0..w * nl + l1];
+                    for (k, &v) in src.iter().enumerate() {
+                        out[(l0 + k) * words_per_lane + w] = v;
+                    }
+                }
+                l0 = l1;
             }
+            w0 = w1;
         }
         out
     };
@@ -1754,28 +1851,22 @@ pub fn run_batch_with_commands_and_workgroup(
         None
     };
     let ram_pool = if ram_pool_bytes > 0 {
-        let v = untranspose(
-            &words[pos..pos + nl * ram_pool_stride as usize],
-            ram_pool_stride as usize,
-        );
-        pos += nl * ram_pool_stride as usize;
+        let v = untranspose(&words[pos..pos + nl * used_pool_stride], used_pool_stride);
+        pos += nl * used_pool_stride;
         v
     } else {
         Vec::new()
     };
     let ram_pool_xz = if ram_pool_xz_bytes > 0 {
-        let v = untranspose(
-            &words[pos..pos + nl * ram_pool_stride as usize],
-            ram_pool_stride as usize,
-        );
-        pos += nl * ram_pool_stride as usize;
+        let v = untranspose(&words[pos..pos + nl * used_pool_stride], used_pool_stride);
+        pos += nl * used_pool_stride;
         Some(v)
     } else {
         None
     };
     let ram_tables = if ram_tables_bytes > 0 {
         let entries = ram_pages as usize + 1;
-        untranspose(&words[pos..pos + nl * entries], entries)
+        untranspose(&ram_tables_raw, entries)
     } else {
         Vec::new()
     };
@@ -1807,6 +1898,26 @@ pub fn run_batch_with_commands_and_workgroup(
     drop(mapped);
     stage.unmap();
     let readback_time = readback_start.elapsed();
+    // Pop the scopes in reverse order; any captured error fails the batch.
+    let mut device_error: Option<wgpu::Error> = None;
+    for scope in [scope_int, scope_val, scope_oom] {
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            device_error.get_or_insert(e);
+        }
+    }
+    if let Some(e) = device_error {
+        return Err(GpuError::Device(format!("GPU batch failed: {e}")));
+    }
+    // A lane that ran and returned OK must have advanced at least one cycle;
+    // status OK with zero cycles means the device silently dropped the work.
+    if outcomes
+        .iter()
+        .any(|o| o.status == super::refcpu::ST_OK && o.cycles == 0)
+    {
+        return Err(GpuError::Device(format!(
+            "GPU kernel made no progress for at least one of {lanes} lanes over {cycles} cycles"
+        )));
+    }
     let timing = BatchTiming {
         init: g.init_time,
         pipeline: pipeline_time,
@@ -1833,7 +1944,7 @@ pub fn run_batch_with_commands_and_workgroup(
             ram_pool,
             ram_pages,
             ram_quota,
-            ram_pool_stride,
+            ram_pool_stride: used_pool_stride as u32,
             check_failures,
             signals_xz,
             ram_pool_xz,

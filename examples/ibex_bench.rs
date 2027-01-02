@@ -302,8 +302,18 @@ fn main() {
         let dt = t.elapsed();
         let lane_cycles = lanes as f64 * tp_cycles as f64;
         let tm = &batch.timing;
+        let bad_lanes = batch.lanes.iter().filter(|l| l.status != 0).count();
+        let max_used_pages = if batch.ram_pages > 0 {
+            let entries = batch.ram_pages as usize + 1;
+            (0..lanes as usize)
+                .map(|l| batch.ram_tables[l * entries + batch.ram_pages as usize])
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
         println!(
-            "gpu throughput lanes={lanes} cycles={tp_cycles}: wall={:.3} s -> {:.2} M lane-cycles/s (status lane0={}) [upload {:.3} dispatch {:.3} readback {:.3}]",
+            "gpu throughput lanes={lanes} cycles={tp_cycles}: wall={:.3} s -> {:.2} M lane-cycles/s (status lane0={}, bad_lanes={bad_lanes}, used_ram_pages={max_used_pages}) [upload {:.3} dispatch {:.3} readback {:.3}]",
             dt.as_secs_f64(),
             lane_cycles / dt.as_secs_f64() / 1e6,
             batch.lanes[0].status,

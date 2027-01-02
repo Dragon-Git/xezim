@@ -1167,6 +1167,61 @@ Remaining gap: single-instance latency (~4 ms/cycle) is a serial dependent-
 load chain in one thread; breaking it needs workgroup-cooperative block
 execution (parallel blocks within a layer + barriers), a kernel rewrite.
 
+### 2.4.17 16384-lane batches: raised defaults, trimmed readback, tiled transposes
+
+The transposed layout made 16384 lanes runnable; this section turns it into
+default-supported, cheaper, and non-silent on failure.
+
+**Defaults.** `DEFAULT_MAX_LANES` 4096 -> 16384 and `HOST_BATCH_WORDS`
+256M -> 512M words (2 GiB). A 16384-lane Ibex hello batch needs 404M host
+words (1.6 GiB; `sig_stride 8030` + RAM pool/tables 16641 + failures per
+lane) and ~6.1 GiB of device buffers (per lane: NBA 119 KiB, wide bank
+79.5 KiB, RAM pool 64 KiB, prune/dirty 41 KiB, signals 32 KiB, settle
+shadow 32 KiB). `XEZIM_MAX_LANES` / `XEZIM_HOST_BATCH_WORDS` still override.
+On 16 GiB hosts 8192 lanes remains the comfortable operating point.
+
+**Host path.**
+* Readback un-transpose is now a 32x32 tiled transpose (both source rows and
+  destination rows stay cache-resident) instead of a column-scatter loop.
+* Sparse RAM page-pool readback is trimmed: the driver first maps the small
+  page table (phase A), takes the maximum allocated-page count over lanes,
+  and copies only that pool prefix (`used_pool_stride`) in phase B. Slots
+  are allocated sequentially from 0 and untouched slots are zero on both
+  sides, so trimming is lossless. `BatchResult::ram_pool_stride` now reports
+  the stored (trimmed) stride; `lane_mem` still materializes dense images.
+  On the Ibex probe no RAM pages are written (`used_ram_pages=0`), so the
+  entire 1 GiB pool copy disappears.
+* Initial signal image fill is blocked in 32-lane groups and the width-mask
+  sweep is hoisted to contiguous lane rows (full masks skipped).
+
+**Failure handling.** Upload/dispatch/readback are wrapped in wgpu error
+scopes (OutOfMemory, Validation, Internal) and the batch fails with
+`GpuError::Device` if any error was captured. A lane that reports OK with
+zero cycles (status OK where a positive-cycle run must have advanced) is
+rejected as a dropped-work error, so an intermittent device no-op can never
+return stale zero-filled state as a successful result.
+
+**Measured (release, Ibex hello, 1000-cycle probes, Memory, defaults only):**
+
+| lanes | §2.4.16 | now | gain |
+|---|---|---|---|
+| 4096 | 5.880 s (0.70 M) | 5.093 s (0.80 M) | +14% |
+| 8192 | 8.056 s (1.02 M) | 6.6-7.2 s (1.14-1.24 M) | +12-21% |
+| 12288 | 10.374 s (0.99 M)* | 10.204 s (1.20 M) | +21% |
+| 16384 | 18.798 s (0.87 M)* | **15.896 s (1.03 M)** | +18% |
+
+*Earlier 12288/16384 numbers needed `XEZIM_MAX_LANES`/`XEZIM_HOST_BATCH_WORDS`
+overrides; now they run on defaults. All lanes report `status=0`
+(`bad_lanes=0`, 16384 statuses checked). 16384 steady-state slope (200 vs
+1000 cycles): (15.9-4.3)/800 = 14.5 ms/cycle -> **1.13 M lane-cycles/s**;
+the remaining ~1.9 s per batch is fixed host cost (upload 0.58 s + readback
+copy/untranspose ~1.3 s).
+
+Single-lane 20000-cycle regression check: 3.982/3.980/3.981 ms/cycle,
+status=0 stop_cycle=20000, refcpu 0.563 ms/cycle; 8/64-lane probes
+4.104/4.313 s. Tests: 113/113 differential (new 8192-lane per-lane
+independence test across both placements) and 295/295 lib unit tests pass.
+
 
 ## 3. Correctness evidence
 
