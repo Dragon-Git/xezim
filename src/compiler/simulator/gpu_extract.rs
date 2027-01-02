@@ -40,6 +40,56 @@ fn elem_span(elem_words: &[u32], off: u32) -> Option<(u32, u32)> {
     Some((first, hi - lo + 1))
 }
 
+/// Value words per NBA entry plane: the maximum word count of any signal an
+/// NBA operation can target (including element-backed signals and packed-RAM
+/// cells), so entry slots stay compact when the program's `reg_words` is large
+/// only because of unrelated wide datapath signals.
+fn nba_plane_words(program: &Program) -> u32 {
+    let words = |sig: u32| program.signals.get(sig as usize).map(|m| m.words).unwrap_or(1);
+    let mut elem_max = 1u32;
+    for rec in program.elem_words.chunks_exact(4) {
+        let first = rec[0];
+        let span = rec[2].saturating_sub(rec[1]);
+        for s in first..=first.saturating_add(span) {
+            elem_max = elem_max.max(words(s));
+        }
+    }
+    let mem_max = program
+        .mem_segs
+        .iter()
+        .map(|m| (m.width + 31) / 32)
+        .max()
+        .unwrap_or(1);
+    let mut w = 1u32;
+    for insn in &program.insns {
+        let f = insn.f;
+        match Op::from_code(insn.op) {
+            Some(Op::StoreNba)
+            | Some(Op::ConstStoreNba)
+            | Some(Op::RangeStoreNba)
+            | Some(Op::RangeStoreNbaDyn)
+            | Some(Op::RangeFillNbaW)
+            | Some(Op::RangeStoreNbaW)
+            | Some(Op::WStoreNba)
+            | Some(Op::WRangeStoreNba)
+            | Some(Op::RangeStoreW) => {
+                w = w.max(words(f[0]));
+            }
+            Some(Op::NbaFromElem) | Some(Op::WNbaFromElem) => {
+                w = w.max(words(f[1])).max(elem_max);
+            }
+            Some(Op::ElemStoreNba) | Some(Op::ElemStoreNbaFromSig) => {
+                w = w.max(elem_max);
+            }
+            Some(Op::WElemStoreNba) => {
+                w = w.max(elem_max).max(mem_max);
+            }
+            _ => {}
+        }
+    }
+    w
+}
+
 /// Split a simulator `Value` into its per-`u32`-word X/Z mask seed. The mask
 /// plane mirrors the value plane word-for-word; inline values take the low
 /// half of each 64-bit mask word, wide values split across the two halves.
@@ -1504,6 +1554,7 @@ impl Simulator {
             num_regs: num_regs.max(1),
             signals,
             nba_cap: nba_cap.max(1),
+            nba_words: 0,
             max_settle: MAX_SETTLE,
             reg_words,
             sig_stride: 0,
@@ -1550,6 +1601,16 @@ impl Simulator {
         }
 
         program.finalize();
+        program.nba_words = nba_plane_words(&program);
+        if std::env::var_os("XEZIM_NBA_DIAG").is_some() {
+            eprintln!(
+                "[nba-diag] nba_words={} entry_words={} nba_cap={} reg_words={}",
+                program.nba_words,
+                program.nba_entry_words(),
+                program.nba_cap,
+                program.reg_words
+            );
+        }
 
         // One-pass settle: layer comb blocks by signal-plane dependency. A
         // cycle (self read-write loop or signal-level pseudo-cycle) keeps the

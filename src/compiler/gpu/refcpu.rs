@@ -459,12 +459,23 @@ impl<'a> Lane<'a> {
     }
 
     fn nba_entries(&self) -> usize {
-        let stride = self.p.nba_entry_words() as usize;
+        let stride = self.nba_ref_entry_words();
         self.nba.len() / stride
     }
 
+    /// Words per NBA entry in the reference model's own queue layout. The
+    /// reference keeps its original `reg_words`-derived padding; the device
+    /// layout is an independent implementation detail.
+    fn nba_ref_entry_words(&self) -> usize {
+        if self.p.reg_words == 0 {
+            3
+        } else {
+            1 + 2 * self.p.reg_words as usize
+        }
+    }
+
     fn nba_slot(&self, sig: u32) -> Option<usize> {
-        let stride = self.p.nba_entry_words() as usize;
+        let stride = self.nba_ref_entry_words();
         self.nba.chunks(stride).position(|entry| entry[0] == sig)
     }
 
@@ -1137,7 +1148,7 @@ impl<'a> Lane<'a> {
                     let wm = mask_of(w);
                     let lowmask = wm << f[2];
                     let field = (self.regs[f[3] as usize] & wm) << f[2];
-                    let stride = self.p.nba_entry_words() as usize;
+                    let stride = self.nba_ref_entry_words();
                     let mask_base = self.nba_mask_base();
                     if let Some(e) = self.nba.chunks_mut(stride).find(|e| e[0] == f[0]) {
                         e[1] = (e[1] & !lowmask) | field;
@@ -2265,7 +2276,7 @@ impl<'a> Lane<'a> {
             // kernels' `find_nba` semantics): repeated range stores in one
             // block must not grow the queue or the batch overflows where the
             // device path does not.
-            let stride = self.p.nba_entry_words() as usize;
+            let stride = self.nba_ref_entry_words();
             let mask_base = self.nba_mask_base();
             if let Some(slot) = self.nba_slot(sig) {
                 let e = &mut self.nba[slot * stride..(slot + 1) * stride];
@@ -2364,7 +2375,7 @@ impl<'a> Lane<'a> {
         }
         if nba {
             let slot = self.nba_slot(sig);
-            let stride = self.p.nba_entry_words() as usize;
+            let stride = self.nba_ref_entry_words();
             let mask_base = self.nba_mask_base();
             if let Some(slot) = slot {
                 let e = &mut self.nba[slot * stride..(slot + 1) * stride];
@@ -2441,7 +2452,7 @@ impl<'a> Lane<'a> {
         let fill = if bit { u32::MAX } else { 0 };
         if nba {
             let slot = self.nba_slot(sig);
-            let stride = self.p.nba_entry_words() as usize;
+            let stride = self.nba_ref_entry_words();
             let mask_base = self.nba_mask_base();
             if let Some(slot) = slot {
                 {
@@ -2824,7 +2835,7 @@ impl<'a> Lane<'a> {
     }
 
     fn commit_nba(&mut self) {
-        let stride = self.p.nba_entry_words() as usize;
+        let stride = self.nba_ref_entry_words();
         let wide = self.p.reg_words > 0;
         let mask_base = self.nba_mask_base();
         // Snapshot: the commit loop calls mark_dirty, which needs &mut self.
@@ -3049,12 +3060,12 @@ pub fn run_lane_with_commands(
         mem: program.mem_init.clone(),
         regs: vec![0u32; program.num_regs as usize],
         wregs: vec![0u32; wreg_stride],
-        nba: Vec::with_capacity(program.nba_cap as usize * program.nba_entry_words() as usize),
+        nba: Vec::with_capacity(program.nba_cap as usize * (if program.reg_words == 0 { 3 } else { 1 + 2 * program.reg_words as usize })),
         sigs_xz,
         regs_xz: vec![0u32; program.num_regs as usize],
         wregs_xz: vec![0u32; wreg_stride],
         mem_xz,
-        nba_xz: Vec::with_capacity(program.nba_cap as usize * program.nba_entry_words() as usize),
+        nba_xz: Vec::with_capacity(program.nba_cap as usize * (if program.reg_words == 0 { 3 } else { 1 + 2 * program.reg_words as usize })),
         changed: false,
         overflow: false,
         ram_seen: vec![0u8; program.ram_pages() as usize],

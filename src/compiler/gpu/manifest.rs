@@ -145,6 +145,7 @@ pub fn program_hash(program: &Program) -> u64 {
     hash = mix_u32(hash, super::ir::ABI_VERSION);
     hash = mix_u32(hash, program.num_regs);
     hash = mix_u32(hash, program.nba_cap);
+    hash = mix_u32(hash, program.nba_plane_words());
     hash = mix_u32(hash, program.max_settle);
     hash = mix_u32(hash, program.reg_words);
     hash = mix_u32(hash, program.sig_stride);

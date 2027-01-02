@@ -908,6 +908,7 @@ mod tests {
             num_regs: 4,
             signals: widths.iter().map(|&w| Signal::new(w, false)).collect(),
             nba_cap: NBA_CAP,
+            nba_words: 0,
             max_settle: MAX_SETTLE,
             reg_words: 0,
             sig_stride: 0,

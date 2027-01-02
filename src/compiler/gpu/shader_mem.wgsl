@@ -53,6 +53,15 @@ struct Params {
     ram_pages: u32,
     ram_quota: u32,
     ram_pool_stride: u32,
+    // Sparse touched-word summary for the cyclic-layer delta snapshot
+    // (bitmask over the touched-bitmap words, in the former dirty_next area).
+    d_touch_summary: u32,
+    // NBA geometry: value words per entry plane, hash index base/size and
+    // per-entry home-slot array base (in the same per-lane value plane).
+    nba_words: u32,
+    nba_ht_base: u32,
+    nba_ht_size: u32,
+    nba_home_base: u32,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -269,11 +278,10 @@ const MEM_PRIVATE_REGS: u32 = @XEZIM_PRIVATE_REGS@u;
 var<private> R: array<u32, MEM_PRIVATE_REGS>;
 
 fn entry_words() -> u32 {
-    return select(3u, 1u + 2u * P.reg_words, @XEZIM_REG_WORDS@u > 0u);
+    return 1u + 2u * P.nba_words;
 }
 fn nba_mask_base(base: u32) -> u32 {
-    let value_words = select(1u, P.reg_words, @XEZIM_REG_WORDS@u > 0u);
-    return base + 1u + value_words;
+    return base + 1u + P.nba_words;
 }
 // A signal operand is either a raw signal id (meta lookup) or a resolved
 // reference packed by the driver as tag|offset|words<<21, which removes the
@@ -399,6 +407,14 @@ fn snap_touch(idx: u32, oldv: u32, oldx: u32) {
             if (four() != 0u) {
                 settle_shadow[lidx(P.sig_stride + idx)] = oldx;
             }
+            // Mark the touched-bitmap word in the per-pass summary so
+            // snap_net visits only nonzero groups instead of the whole plane.
+            let si = P.d_touch_summary + (w / 32u);
+            let sbit = 1u << (w % 32u);
+            let sv = prune_dirty[lidx(si)];
+            if ((sv & sbit) == 0u) {
+                prune_dirty[lidx(si)] = sv | sbit;
+            }
         }
     }
     let cur = prune_dirty[lidx(w)];
@@ -443,26 +459,19 @@ fn snap_bits(w: u32, bits: u32) -> u32 {
 }
 fn snap_net() -> u32 {
     var net = 0u;
-    let sb = 2u * P.dirty_words;
-    let n = P.dirty_words;
-    var w = 0u;
-    loop {
-        if (w + 4u > n) { break; }
-        let b0 = prune_dirty[lidx(sb + w)];
-        let b1 = prune_dirty[lidx(sb + w + 1u)];
-        let b2 = prune_dirty[lidx(sb + w + 2u)];
-        let b3 = prune_dirty[lidx(sb + w + 3u)];
-        net = net
-            | snap_bits(w, b0)
-            | snap_bits(w + 1u, b1)
-            | snap_bits(w + 2u, b2)
-            | snap_bits(w + 3u, b3);
-        w = w + 4u;
-    }
-    loop {
-        if (w >= n) { break; }
-        net = net | snap_bits(w, prune_dirty[lidx(sb + w)]);
-        w = w + 1u;
+    let nsum = (P.dirty_words + 31u) / 32u;
+    for (var s: u32 = 0u; s < nsum; s = s + 1u) {
+        let sw = P.d_touch_summary + s;
+        var sum = prune_dirty[lidx(sw)];
+        if (sum == 0u) { continue; }
+        prune_dirty[lidx(sw)] = 0u;
+        loop {
+            let g = s * 32u + countTrailingZeros(sum);
+            let bits = prune_dirty[lidx(2u * P.dirty_words + g)];
+            net = net | snap_bits(g, bits);
+            sum = sum & (sum - 1u);
+            if (sum == 0u) { break; }
+        }
     }
     return net;
 }
@@ -857,14 +866,80 @@ fn elem_mask(off: u32) -> u32 {
     return elem_pool[off + 3u];
 }
 
-fn find_nba(sig: u32) -> u32 {
-    let ew = entry_words();
-    for (var i: u32 = 0u; i < nba_len; i = i + 1u) {
-        if (nget(i * ew) == sig) {
-            return i;
-        }
+// ---- NBA queue: hash-indexed, program-width entries ------------------------
+// Pending entries live in one fixed-stride array sized to the widest signal
+// any NBA operation can target. A per-lane open-addressed hash table keyed by
+// the signal's plane offset (sig_off) maps to the entry slot, making the
+// merge lookup O(1); `home[slot]` records the table position so commit clears
+// it in O(1). Packed-RAM targets and duplicate-signal appends are not indexed
+// and fall back to a linear scan.
+fn nba_ht_hash(key: u32) -> u32 {
+    let k = key * 2654435761u;
+    return (k ^ (k >> 15u)) & (P.nba_ht_size - 1u);
+}
+
+fn nba_ht_register(slot: u32, sig: u32) {
+    if (P.nba_ht_size == 0u || (sig & PACKED_FLAG) != 0u) {
+        nset(P.nba_home_base + slot, 0xFFFFFFFFu);
+        return;
     }
-    return 0xFFFFFFFFu;
+    let key = sig_off(sig);
+    let mask = P.nba_ht_size - 1u;
+    let ew = entry_words();
+    var h = nba_ht_hash(key);
+    var done = 0u;
+    loop {
+        let v = nget(P.nba_ht_base + h);
+        if (v == 0u) {
+            nset(P.nba_ht_base + h, slot + 1u);
+            nset(P.nba_home_base + slot, h);
+            done = 1u;
+        } else {
+            let esig = nget((v - 1u) * ew);
+            if ((esig & PACKED_FLAG) == 0u && sig_off(esig) == key) {
+                // Keep the earliest slot for a signal, matching the old
+                // first-match linear scan.
+                nset(P.nba_home_base + slot, 0xFFFFFFFFu);
+                done = 1u;
+            }
+        }
+        if (done != 0u) { break; }
+        h = (h + 1u) & mask;
+    }
+}
+
+fn find_nba(sig: u32) -> u32 {
+    var result = 0xFFFFFFFFu;
+    if (P.nba_ht_size == 0u || (sig & PACKED_FLAG) != 0u) {
+        let ew = entry_words();
+        for (var i: u32 = 0u; i < nba_len; i = i + 1u) {
+            if (result == 0xFFFFFFFFu && nget(i * ew) == sig) {
+                result = i;
+            }
+        }
+        return result;
+    }
+    let key = sig_off(sig);
+    let mask = P.nba_ht_size - 1u;
+    let ew = entry_words();
+    var h = nba_ht_hash(key);
+    var done = 0u;
+    loop {
+        let v = nget(P.nba_ht_base + h);
+        if (v == 0u) {
+            done = 1u;
+        } else {
+            let slot = v - 1u;
+            let esig = nget(slot * ew);
+            if ((esig & PACKED_FLAG) == 0u && sig_off(esig) == key) {
+                result = slot;
+                done = 1u;
+            }
+        }
+        if (done != 0u) { break; }
+        h = (h + 1u) & mask;
+    }
+    return result;
 }
 
 fn push_nba(sig: u32, val: u32, mask: u32) {
@@ -877,11 +952,12 @@ fn push_nba(sig: u32, val: u32, mask: u32) {
     nset(base, sig);
     nset(base + 1u, val);
     nset(nba_mask_base(base), mask);
+    nba_ht_register(nba_len, sig);
     nba_len = nba_len + 1u;
 }
 
 // Queue the narrow unknown-mask twin of a value NBA entry. The entry layout
-// matches the value entry (signal, mask-plane word, store-enable mask); the
+// matches the value entry (signal, value words, store-enable mask words); the
 // store-enable mask is a separate concept from the unknown-mask bits it
 // accompanies and must not be conflated with them.
 fn push_nba_xz_narrow(sig: u32, xval: u32, mask: u32) {
@@ -898,7 +974,7 @@ fn push_nba_xz_narrow(sig: u32, xval: u32, mask: u32) {
 
 fn push_nba_xz_wide_reg(base: u32, dst: u32, src: u32, live: u32) {
     nxset(base, dst);
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+    for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
         let xv = select(0u, wxget(src, word), word < live);
         nxset(base + 1u + word, xv);
         nxset(nba_mask_base(base) + word, select(0u, 0xFFFFFFFFu, word < live));
@@ -907,7 +983,7 @@ fn push_nba_xz_wide_reg(base: u32, dst: u32, src: u32, live: u32) {
 
 fn push_nba_xz_wide_sig(base: u32, dst: u32, src: u32, live: u32) {
     nxset(base, dst);
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+    for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
         let xv = select(0u, sxget(sig_off(src) + word), word < live);
         nxset(base + 1u + word, xv);
         nxset(nba_mask_base(base) + word, select(0u, 0xFFFFFFFFu, word < live));
@@ -916,7 +992,7 @@ fn push_nba_xz_wide_sig(base: u32, dst: u32, src: u32, live: u32) {
 
 fn push_nba_xz_wide_mem(base: u32, dst: u32, seg: u32, slot: u32, live: u32) {
     nxset(base, dst);
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+    for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
         let xv = select(0u, mxget_word(seg, slot, word), word < live);
         nxset(base + 1u + word, xv);
         nxset(nba_mask_base(base) + word, select(0u, 0xFFFFFFFFu, word < live));
@@ -932,13 +1008,14 @@ fn push_nba_wide(sig: u32, src: u32) {
     let base = nba_len * ew;
     let sw = sig_w(sig);
     nset(base, sig);
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+    for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
         nset(base + 1u + word, wget(src, word));
         nset(nba_mask_base(base) + word, select(0u, 0xFFFFFFFFu, word < sw));
     }
     if (four() != 0u) {
         push_nba_xz_wide_reg(base, sig, src, sw);
     }
+    nba_ht_register(nba_len, sig);
     nba_len = nba_len + 1u;
 }
 
@@ -951,13 +1028,14 @@ fn push_nba_wide_sig(dst: u32, src: u32) {
     let base = nba_len * ew;
     let sw = sig_w(src);
     nset(base, dst);
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+    for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
         nset(base + 1u + word, select(0u, sget(sig_off(src) + word), word < sw));
         nset(nba_mask_base(base) + word, select(0u, 0xFFFFFFFFu, word < sw));
     }
     if (four() != 0u) {
         push_nba_xz_wide_sig(base, dst, src, sw);
     }
+    nba_ht_register(nba_len, dst);
     nba_len = nba_len + 1u;
 }
 
@@ -969,14 +1047,16 @@ fn push_nba_wide_packed(seg: u32, slot: u32, src: u32) {
     let ew = entry_words();
     let base = nba_len * ew;
     let mw = mem_words(seg);
-    nset(base, packed_target(seg, slot));
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+    let ptgt = packed_target(seg, slot);
+    nset(base, ptgt);
+    for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
         nset(base + 1u + word, select(0u, wget(src, word), word < mw));
         nset(nba_mask_base(base) + word, select(0u, 0xFFFFFFFFu, word < mw));
     }
     if (four() != 0u) {
-        push_nba_xz_wide_reg(base, packed_target(seg, slot), src, mw);
+        push_nba_xz_wide_reg(base, ptgt, src, mw);
     }
+    nba_ht_register(nba_len, ptgt);
     nba_len = nba_len + 1u;
 }
 
@@ -990,7 +1070,7 @@ fn push_nba_wide_packed_src(dst: u32, r: ElemRef) {
     let mw = mem_words(r.seg);
     let cell = mem_cell(r.seg, r.slot);
     nset(base, dst);
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+    for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
         let v = select(0u, ram_read(cell + word), word < mw);
         nset(base + 1u + word, v);
         nset(nba_mask_base(base) + word, select(0u, 0xFFFFFFFFu, word < mw));
@@ -998,6 +1078,7 @@ fn push_nba_wide_packed_src(dst: u32, r: ElemRef) {
     if (four() != 0u) {
         push_nba_xz_wide_mem(base, dst, r.seg, r.slot, mw);
     }
+    nba_ht_register(nba_len, dst);
     nba_len = nba_len + 1u;
 }
 
@@ -1011,19 +1092,20 @@ fn push_nba_wide_poison(dst: u32, two_state: u32) {
     let sw = sig_w(dst);
     let poison_x = select(0u, 0xFFFFFFFFu, two_state == 0u);
     nset(base, dst);
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+    for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
         let mask = select(0u, 0xFFFFFFFFu, word < sw);
         nset(base + 1u + word, 0u);
         nset(nba_mask_base(base) + word, mask);
     }
     if (four() != 0u) {
         nxset(base, dst);
-        for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
             let mask = select(0u, 0xFFFFFFFFu, word < sw);
             nxset(base + 1u + word, poison_x & mask);
             nxset(nba_mask_base(base) + word, mask);
         }
     }
+    nba_ht_register(nba_len, dst);
     nba_len = nba_len + 1u;
 }
 
@@ -1040,19 +1122,20 @@ fn push_nba_sig(sig: u32) {
     let off = sig_off(sig);
     let sw = sig_w(sig);
     nset(base, sig);
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+    for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
         let v = select(0u, sget(off + word), word < sw);
         nset(base + 1u + word, v);
         nset(nba_mask_base(base) + word, 0u);
     }
     if (four() != 0u) {
         nxset(base, sig);
-        for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
             let xv = select(0u, sxget(off + word), word < sw);
             nxset(base + 1u + word, xv);
             nxset(nba_mask_base(base) + word, 0u);
         }
     }
+    nba_ht_register(nba_len, sig);
     nba_len = nba_len + 1u;
 }
 
@@ -1061,6 +1144,12 @@ fn commit_nba() {
     for (var i: u32 = 0u; i < nba_len; i = i + 1u) {
         let base = i * ew;
         let sig = nget(base);
+        if (P.nba_ht_size != 0u) {
+            let home = nget(P.nba_home_base + i);
+            if (home != 0xFFFFFFFFu) {
+                nset(P.nba_ht_base + home, 0u);
+            }
+        }
         if (sig & PACKED_FLAG) != 0u {
             let seg = ((sig & ~PACKED_FLAG) >> 24u) & PACKED_SEG_MASK;
             let slot = sig & PACKED_SLOT_MASK;
@@ -1079,48 +1168,30 @@ fn commit_nba() {
             continue;
         }
         let off = sig_off(sig);
+        let sw = sig_w(sig);
         if (four() == 0u) {
-            if (@XEZIM_REG_WORDS@u > 0u) {
-                let sw = sig_w(sig);
-                for (var word: u32 = 0u; word < sw; word = word + 1u) {
-                    let live = sget(off + word);
-                    let pending = nget(base + 1u + word);
-                    let mask = nget(nba_mask_base(base) + word);
-                    sset_old(off + word, live, (live & ~mask) | (pending & mask));
-                }
-            } else {
-                let live = sget(off);
-                let pending = nget(base + 1u);
-                let mask = nget(nba_mask_base(base));
-                sset_old(off, live, (live & ~mask) | (pending & mask));
+            for (var word: u32 = 0u; word < sw; word = word + 1u) {
+                let live = sget(off + word);
+                let pending = nget(base + 1u + word);
+                let mask = nget(nba_mask_base(base) + word);
+                sset_old(off + word, live, (live & ~mask) | (pending & mask));
             }
         } else {
             // Four-state: merge value and X/Z commits per word so each word
             // takes one pair load/store and one dirty-touch call.
-            if (@XEZIM_REG_WORDS@u > 0u) {
-                let sw = sig_w(sig);
-                for (var word: u32 = 0u; word < sw; word = word + 1u) {
-                    let idx = off + word;
-                    let live = sget(idx);
-                    let livex = sxget(idx);
-                    let pending = nget(base + 1u + word);
-                    let mask = nget(nba_mask_base(base) + word);
-                    let px = nxget(base + 1u + word);
-                    let mx = nxget(nba_mask_base(base) + word);
-                    sset_pair(
-                        idx,
-                        (live & ~mask) | (pending & mask),
-                        (livex & ~mx) | (px & mx),
-                    );
-                }
-            } else {
-                let live = sget(off);
-                let livex = sxget(off);
-                let pending = nget(base + 1u);
-                let mask = nget(nba_mask_base(base));
-                let px = nxget(base + 1u);
-                let mx = nxget(nba_mask_base(base));
-                sset_pair(off, (live & ~mask) | (pending & mask), (livex & ~mx) | (px & mx));
+            for (var word: u32 = 0u; word < sw; word = word + 1u) {
+                let idx = off + word;
+                let live = sget(idx);
+                let livex = sxget(idx);
+                let pending = nget(base + 1u + word);
+                let mask = nget(nba_mask_base(base) + word);
+                let px = nxget(base + 1u + word);
+                let mx = nxget(nba_mask_base(base) + word);
+                sset_pair(
+                    idx,
+                    (live & ~mask) | (pending & mask),
+                    (livex & ~mx) | (px & mx),
+                );
             }
         }
     }
@@ -1411,7 +1482,7 @@ fn wput_w(r: u32, bit: u32, val: u32, live: u32) {
     } else {
         let rem = 32u - bi;
         wset(r, wi, (wget(r, wi) & ~(vmask << bi)) | (v << bi));
-        if (wi + 1u < P.reg_words) {
+        if (wi + 1u < P.nba_words) {
             wset(r, wi + 1u, (wget(r, wi + 1u) & ~(vmask >> rem)) | (v >> rem));
         }
     }
@@ -1429,7 +1500,7 @@ fn wput_w_x(r: u32, bit: u32, val: u32, live: u32) {
     } else {
         let rem = 32u - bi;
         wxset(r, wi, (wxget(r, wi) & ~(vmask << bi)) | (v << bi));
-        if (wi + 1u < P.reg_words) {
+        if (wi + 1u < P.nba_words) {
             wxset(r, wi + 1u, (wxget(r, wi + 1u) & ~(vmask >> rem)) | (v >> rem));
         }
     }
@@ -1757,7 +1828,7 @@ fn wide_range_fill(sig: u32, lo: u32, hi: u32, bit: u32, nba: u32) {
 // Queue a dynamic-offset slice store; wide programs snapshot the whole signal,
 // narrow programs queue the merged single word without touching the live plane.
 fn dyn_range_store_nba(sig: u32, lo: u32, val: u32, w: u32, xval: u32) {
-    if (@XEZIM_REG_WORDS@u > 0u) {
+    if (sig_w(sig) > 1u) {
         push_nba_sig(sig);
         if (overflow == 0u) {
             let base = (nba_len - 1u) * entry_words();
@@ -3341,7 +3412,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // their lengths.
             for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
                 prune_dirty[lidx(w)] = 0u;
-                prune_dirty[lidx(2u * P.dirty_words + w)] = 0u;
             }
             prune_dirty[lidx(P.d_dirty_len)] = 0u;
             for (var w: u32 = 0u; w < P.active_seen_words; w = w + 1u) {

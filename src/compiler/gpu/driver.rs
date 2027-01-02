@@ -318,6 +318,16 @@ struct Params {
     ram_pages: u32,
     ram_quota: u32,
     ram_pool_stride: u32,
+    // Sparse touched-word summary for the cyclic-layer delta snapshot: per
+    // lane this points at a small bitmask of which touched-bitmap words are
+    // nonzero (reuses the former dirty_next region).
+    d_touch_summary: u32,
+    // NBA geometry: value words per entry plane, and (Memory placement only)
+    // the per-lane hash index base/size plus the per-entry home-slot array.
+    nba_words: u32,
+    nba_ht_base: u32,
+    nba_ht_size: u32,
+    nba_home_base: u32,
 }
 
 /// Outcome of one lane after the chunked run finished.
@@ -846,7 +856,15 @@ pub fn run_batch_with_commands_and_workgroup(
     let need_sigs = lanes as u64 * sig_stride as u64;
     let need_regs = lanes as u64 * program.num_regs as u64;
     let need_wregs = lanes as u64 * wreg_stride as u64;
-    let need_nba = lanes as u64 * program.nba_cap as u64 * entry_words as u64;
+    // The value NBA plane carries the per-lane hash index and home-slot
+    // table on the Memory placement (the Private kernel scans linearly).
+    let nba_index_words = if placement == Placement::Memory {
+        program.nba_index_words() as u64
+    } else {
+        0
+    };
+    let need_nba =
+        lanes as u64 * (program.nba_cap as u64 * entry_words as u64 + nba_index_words);
     let need_insn = program.insn_words().len() as u64;
     let need_block = program.block_words().len() as u64;
     let need_const = program.const_words.len() as u64;
@@ -1258,9 +1276,16 @@ pub fn run_batch_with_commands_and_workgroup(
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let nba_lane_words = {
+        let mut w = program.nba_cap as u64 * entry_words as u64;
+        if placement == Placement::Memory {
+            w += program.nba_index_words() as u64;
+        }
+        w
+    };
     let nba_buf = g.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("xezim-nba"),
-        size: (lanes as u64 * program.nba_cap as u64 * entry_words as u64).max(1) * 4,
+        size: (lanes as u64 * nba_lane_words).max(1) * 4,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -1540,6 +1565,7 @@ pub fn run_batch_with_commands_and_workgroup(
     // sparse dirty-word list + length, active-block seen bitmap,
     // per-layer active block count, per-layer compressed active block list.
     let active_seen_words = (program.blocks.len() as u32 + 31) / 32;
+    let d_touch_summary = dirty_words_u32;
     let d_dirty_list = dirty_words_u32 * 3;
     // Sparse list stores plane-word indices (0..sig_stride), one per bit.
     let d_dirty_len = d_dirty_list + sig_stride;
@@ -1748,6 +1774,23 @@ pub fn run_batch_with_commands_and_workgroup(
             ram_pages,
             ram_quota,
             ram_pool_stride,
+            d_touch_summary,
+            nba_words: program.nba_plane_words(),
+            nba_ht_base: if placement == Placement::Memory {
+                program.nba_cap * entry_words
+            } else {
+                0
+            },
+            nba_ht_size: if placement == Placement::Memory {
+                program.nba_ht_size()
+            } else {
+                0
+            },
+            nba_home_base: if placement == Placement::Memory {
+                program.nba_cap * entry_words + program.nba_ht_size()
+            } else {
+                0
+            },
         };
         g.queue
             .write_buffer(&param_buf, 0, bytemuck::bytes_of(&params));

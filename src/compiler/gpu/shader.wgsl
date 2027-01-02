@@ -60,6 +60,18 @@ struct Params {
     d_active_seen: u32,
     d_layer_len: u32,
     d_layer_blocks: u32,
+    // Trailing fields keep this uniform record layout-aligned with the Memory
+    // kernel (the Private kernel does not use the sparse-RAM or hash-index
+    // fields, but must see the same offsets for the ones it does use).
+    private_regs: u32,
+    ram_pages: u32,
+    ram_quota: u32,
+    ram_pool_stride: u32,
+    d_touch_summary: u32,
+    nba_words: u32,
+    nba_ht_base: u32,
+    nba_ht_size: u32,
+    nba_home_base: u32,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -276,11 +288,10 @@ var<private> fail_n: u32;
 
 
 fn entry_words() -> u32 {
-    return select(3u, 1u + 2u * P.reg_words, @XEZIM_REG_WORDS@u > 0u);
+    return 1u + 2u * P.nba_words;
 }
 fn nba_mask_base(base: u32) -> u32 {
-    let value_words = select(1u, P.reg_words, @XEZIM_REG_WORDS@u > 0u);
-    return base + 1u + value_words;
+    return base + 1u + P.nba_words;
 }
 // A signal operand is either a raw signal id (meta lookup) or a resolved
 // reference packed by the driver as tag|offset|words<<21, which removes the
@@ -346,6 +357,12 @@ fn snap_touch(idx: u32, oldv: u32, oldx: u32) {
             if (four() != 0u) {
                 settle_snap[lidx(P.sig_stride + idx)] = oldx;
             }
+            let si = P.d_touch_summary + (w / 32u);
+            let sbit = 1u << (w % 32u);
+            let sv = prune_dirty[lidx(si)];
+            if ((sv & sbit) == 0u) {
+                prune_dirty[lidx(si)] = sv | sbit;
+            }
         }
     }
     let cur = prune_dirty[lidx(w)];
@@ -368,25 +385,34 @@ fn wf_wake_word(idx: u32) {
 }
 fn snap_net() -> u32 {
     var net = 0u;
-    for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
-        let sb = 2u * P.dirty_words + w;
-        var bits = prune_dirty[lidx(sb)];
-        if (bits == 0u) { continue; }
-        prune_dirty[lidx(sb)] = 0u;
+    let nsum = (P.dirty_words + 31u) / 32u;
+    for (var s: u32 = 0u; s < nsum; s = s + 1u) {
+        let sw = P.d_touch_summary + s;
+        var sum = prune_dirty[lidx(sw)];
+        if (sum == 0u) { continue; }
+        prune_dirty[lidx(sw)] = 0u;
         loop {
-            let b = countTrailingZeros(bits);
-            let idx = w * 32u + b;
-            var changed = 0u;
-            if (settle_snap[lidx(idx)] != S[idx]) { changed = 1u; }
-            if (four() != 0u) {
-                if (settle_snap[lidx(P.sig_stride + idx)] != SX[idx]) { changed = 1u; }
+            let g = s * 32u + countTrailingZeros(sum);
+            let sb = 2u * P.dirty_words + g;
+            var bits = prune_dirty[lidx(sb)];
+            prune_dirty[lidx(sb)] = 0u;
+            loop {
+                let b = countTrailingZeros(bits);
+                let idx = g * 32u + b;
+                var changed = 0u;
+                if (settle_snap[lidx(idx)] != S[idx]) { changed = 1u; }
+                if (four() != 0u) {
+                    if (settle_snap[lidx(P.sig_stride + idx)] != SX[idx]) { changed = 1u; }
+                }
+                if (changed != 0u) {
+                    net = 1u;
+                    if (wf_waking != 0u) { wf_wake_word(idx); }
+                }
+                bits = bits & (bits - 1u);
+                if (bits == 0u) { break; }
             }
-            if (changed != 0u) {
-                net = 1u;
-                if (wf_waking != 0u) { wf_wake_word(idx); }
-            }
-            bits = bits & (bits - 1u);
-            if (bits == 0u) { break; }
+            sum = sum & (sum - 1u);
+            if (sum == 0u) { break; }
         }
     }
     return net;
@@ -689,7 +715,7 @@ fn push_nba_xz_narrow(sig: u32, xval: u32, mask: u32) {
 
 fn push_nba_xz_wide_reg(base: u32, dst: u32, src: u32, live: u32) {
     nxset(base, dst);
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+    for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
         let xv = select(0u, wxget(src, word), word < live);
         nxset(base + 1u + word, xv);
         nxset(nba_mask_base(base) + word, select(0u, 0xFFFFFFFFu, word < live));
@@ -698,7 +724,7 @@ fn push_nba_xz_wide_reg(base: u32, dst: u32, src: u32, live: u32) {
 
 fn push_nba_xz_wide_sig(base: u32, dst: u32, src: u32, live: u32) {
     nxset(base, dst);
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+    for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
         let xv = select(0u, sxget(sig_off(src) + word), word < live);
         nxset(base + 1u + word, xv);
         nxset(nba_mask_base(base) + word, select(0u, 0xFFFFFFFFu, word < live));
@@ -715,14 +741,14 @@ fn push_nba_wide_poison(dst: u32, two_state: u32) {
     let sw = sig_w(dst);
     let poison_x = select(0u, 0xFFFFFFFFu, two_state == 0u);
     NBA[base] = dst;
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+    for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
         let mask = select(0u, 0xFFFFFFFFu, word < sw);
         NBA[base + 1u + word] = 0u;
         NBA[nba_mask_base(base) + word] = mask;
     }
     if (four() != 0u) {
         nxset(base, dst);
-        for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
             let mask = select(0u, 0xFFFFFFFFu, word < sw);
             nxset(base + 1u + word, poison_x & mask);
             nxset(nba_mask_base(base) + word, mask);
@@ -740,7 +766,7 @@ fn push_nba_wide(sig: u32, src: u32) {
     let base = nba_len * ew;
     let sw = sig_w(sig);
     NBA[base] = sig;
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+    for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
         NBA[base + 1u + word] = W[w_off(src) + word];
         NBA[nba_mask_base(base) + word] = select(0u, 0xFFFFFFFFu, word < sw);
     }
@@ -759,7 +785,7 @@ fn push_nba_wide_sig(dst: u32, src: u32) {
     let base = nba_len * ew;
     let sw = sig_w(src);
     NBA[base] = dst;
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+    for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
         var wv = 0u;
         if (word < sw) { wv = S[sig_off(src) + word]; }
         NBA[base + 1u + word] = wv;
@@ -784,7 +810,7 @@ fn push_nba_sig(sig: u32) {
     let off = sig_off(sig);
     let sw = sig_w(sig);
     NBA[base] = sig;
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+    for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
         var v = 0u;
         if (word < sw) { v = S[off + word]; }
         NBA[base + 1u + word] = v;
@@ -792,7 +818,7 @@ fn push_nba_sig(sig: u32) {
     }
     if (four() != 0u) {
         nxset(base, sig);
-        for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
+        for (var word: u32 = 0u; word < P.nba_words; word = word + 1u) {
             let xv = select(0u, sxget(off + word), word < sw);
             nxset(base + 1u + word, xv);
             nxset(nba_mask_base(base) + word, 0u);
@@ -807,19 +833,12 @@ fn commit_nba() {
         let base = i * ew;
         let sig = NBA[base];
         let off = sig_off(sig);
-        if (@XEZIM_REG_WORDS@u > 0u) {
-            let sw = sig_w(sig);
-            for (var word: u32 = 0u; word < sw; word = word + 1u) {
-                let live = S[off + word];
-                let pending = NBA[base + 1u + word];
-                let mask = NBA[nba_mask_base(base) + word];
-                sset(off + word, (live & ~mask) | (pending & mask));
-            }
-        } else {
-            let live = S[off];
-            let pending = NBA[base + 1u];
-            let mask = NBA[nba_mask_base(base)];
-            sset(off, (live & ~mask) | (pending & mask));
+        let sw = sig_w(sig);
+        for (var word: u32 = 0u; word < sw; word = word + 1u) {
+            let live = S[off + word];
+            let pending = NBA[base + 1u + word];
+            let mask = NBA[nba_mask_base(base) + word];
+            sset(off + word, (live & ~mask) | (pending & mask));
         }
     }
     if (four() != 0u) {
@@ -827,19 +846,12 @@ fn commit_nba() {
             let base = i * ew;
             let sig = nxget(base);
             let off = sig_off(sig);
-            if (@XEZIM_REG_WORDS@u > 0u) {
-                let sw = sig_w(sig);
-                for (var word: u32 = 0u; word < sw; word = word + 1u) {
-                    let live = sxget(off + word);
-                    let pending = nxget(base + 1u + word);
-                    let mask = nxget(nba_mask_base(base) + word);
-                    sxset(off + word, (live & ~mask) | (pending & mask));
-                }
-            } else {
-                let live = sxget(off);
-                let pending = nxget(base + 1u);
-                let mask = nxget(nba_mask_base(base));
-                sxset(off, (live & ~mask) | (pending & mask));
+            let sw = sig_w(sig);
+            for (var word: u32 = 0u; word < sw; word = word + 1u) {
+                let live = sxget(off + word);
+                let pending = nxget(base + 1u + word);
+                let mask = nxget(nba_mask_base(base) + word);
+                sxset(off + word, (live & ~mask) | (pending & mask));
             }
         }
     }
@@ -2592,7 +2604,7 @@ fn nba_entry_put(base: u32, bit: u32, val: u32, live: u32) {
         let rem = 32u - bi;
         NBA[base + 1u + wi] = (NBA[base + 1u + wi] & ~(vmask << bi)) | (v << bi);
         NBA[mb + wi] = NBA[mb + wi] | (vmask << bi);
-        if (wi + 1u < P.reg_words) {
+        if (wi + 1u < P.nba_words) {
             NBA[base + 1u + wi + 1u] = (NBA[base + 1u + wi + 1u] & ~(vmask >> rem)) | (v >> rem);
             NBA[mb + wi + 1u] = NBA[mb + wi + 1u] | (vmask >> rem);
         }
@@ -2613,7 +2625,7 @@ fn nba_entry_put_xz(base: u32, bit: u32, xval: u32, live: u32) {
         let rem = 32u - bi;
         nxset(base + 1u + wi, (nxget(base + 1u + wi) & ~(xmask << bi)) | (x << bi));
         nxset(mb + wi, nxget(mb + wi) | (xmask << bi));
-        if (wi + 1u < P.reg_words) {
+        if (wi + 1u < P.nba_words) {
             nxset(base + 1u + wi + 1u, (nxget(base + 1u + wi + 1u) & ~(xmask >> rem)) | (x >> rem));
             nxset(mb + wi + 1u, nxget(mb + wi + 1u) | (xmask >> rem));
         }
@@ -2680,7 +2692,7 @@ fn wide_range_fill(sig: u32, lo: u32, hi: u32, bit: u32, nba: u32) {
 // Queue a dynamic-offset slice store; wide programs snapshot the whole signal,
 // narrow programs queue the merged single word without touching the live plane.
 fn dyn_range_store_nba(sig: u32, lo: u32, val: u32, w: u32, xval: u32) {
-    if (@XEZIM_REG_WORDS@u > 0u) {
+    if (sig_w(sig) > 1u) {
         push_nba_sig(sig);
         if (overflow == 0u) {
             let base = (nba_len - 1u) * entry_words();
@@ -2952,7 +2964,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // their lengths.
             for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
                 prune_dirty[lidx(w)] = 0u;
-                prune_dirty[lidx(2u * P.dirty_words + w)] = 0u;
             }
             prune_dirty[lidx(P.d_dirty_len)] = 0u;
             for (var w: u32 = 0u; w < P.active_seen_words; w = w + 1u) {

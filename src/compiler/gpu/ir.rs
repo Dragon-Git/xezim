@@ -22,7 +22,7 @@
 
 /// ABI version. Bumped whenever record layout or opcode meaning changes;
 /// a cached program with a different version must be relowered.
-pub const ABI_VERSION: u32 = 21;
+pub const ABI_VERSION: u32 = 22;
 
 /// Shader instruction record width: two 16-byte-aligned `vec4<u32>` words
 /// (`op, f0..f6`) for coalesced 128-bit loads.
@@ -493,6 +493,9 @@ pub struct Program {
     pub blocks: Vec<Block>,
     /// Registers reserved per lane (maximum over blocks).
     pub num_regs: u32,
+    /// Value words per NBA queue entry plane (the mask plane mirrors it):
+    /// 0 means "derive from `reg_words`" for hand-built programs.
+    pub nba_words: u32,
     pub signals: Vec<Signal>,
     pub nba_cap: u32,
     pub max_settle: u32,
@@ -665,12 +668,34 @@ impl Program {
     /// the pending value words, and one mask word per pending value word. The
     /// mask lets a slice NBA commit only its assigned bits without overwriting
     /// blocking assignments to the remaining bits in the same active region.
-    pub fn nba_entry_words(&self) -> u32 {
-        if self.reg_words == 0 {
-            3
+    /// Value words per NBA entry plane; hand-built programs leave
+    /// `nba_words == 0` to keep the legacy `reg_words`-derived layout.
+    pub fn nba_plane_words(&self) -> u32 {
+        if self.nba_words != 0 {
+            self.nba_words
+        } else if self.reg_words != 0 {
+            self.reg_words
         } else {
-            1 + 2 * self.reg_words
+            1
         }
+    }
+
+    /// Words occupied by one NBA queue entry: the signal id, then the value
+    /// word(s) and the store-enable mask word(s).
+    pub fn nba_entry_words(&self) -> u32 {
+        1 + 2 * self.nba_plane_words()
+    }
+
+    /// Per-lane open-addressed hash table size (power of two) used by the
+    /// Memory kernel to find pending NBA entries in O(1).
+    pub fn nba_ht_size(&self) -> u32 {
+        self.nba_cap.saturating_mul(2).max(64).next_power_of_two()
+    }
+
+    /// Words per lane appended to the value NBA plane for the hash index and
+    /// its per-entry home-slot table (Memory placement only).
+    pub fn nba_index_words(&self) -> u32 {
+        self.nba_ht_size() + self.nba_cap
     }
 
     /// Per-entry NBA queue words for the whole lane image.
@@ -914,6 +939,7 @@ mod tests {
             num_regs: 2,
             signals: vec![Signal::new(8, false)],
             nba_cap: NBA_CAP,
+            nba_words: 0,
             max_settle: MAX_SETTLE,
             reg_words: 0,
             sig_stride: 0,
