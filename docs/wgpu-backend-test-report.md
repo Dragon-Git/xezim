@@ -1816,3 +1816,74 @@ levers.
 Correctness: GPU vs refcpu final state 0 value / 0 XZ word diffs at 60 and
 1000 cycles; 298/298 lib tests and 113/113 differential tests pass (three
 consecutive full runs).
+
+### 2.4.22 P3/P5/P6/P7: Halt removal, branch guard, two fusions, layer-cyclic table, workgroup tuning
+
+Remaining per-instruction-cost items, with A/B measurements:
+
+- **P6 — trailing Halt removal actually kept.** `lower_block`'s peephole already
+  dropped the trailing `Halt`, but `gpu_extract` re-appended one to every
+  block (`run_block` exits on `p >= len` anyway). Removing that re-append
+  dropped 1392 static instructions and 214 dynamic instructions per cycle
+  (`Halt` was 7% of the dynamic stream); the two synthetic fast-direct-copy
+  blocks lost their Halts too. Dynamic IR insns/cycle: 3179.7 -> 2896.6
+  (-8.9%), program 14570 -> 12799 instructions.
+- **P3 — guard on backward control flow only.** `run_block` no longer
+  increments/compares the divergence guard on every instruction; the count is
+  charged only when `np <= p`. Same divergence bound, one compare/branch per
+  instruction removed from the hot path.
+- **P5 — two new peephole fusions** (ABI 22 -> 23), plus a second pair pass so
+  pairs exposed by the first pass also fuse:
+  - `ConstStore d,v,sig,mask; Jmp t` -> `ConstStoreJmp`
+    (`f=[d,v,sig,mask,t]`, `pc_field` remapped, blocking sig write);
+  - `LoadSig d,sig; StoreNba dst,d,w,mask` -> `SigStoreNba`
+    (`f=[d,sig,dst,mask]`, keeps the register definition, feeds the NBA).
+  Admission X-free driven-set lists, layer read/write analysis and refcpu arms
+  were updated for both opcodes.
+- **Cross-lane constant reuse (RTL-shared)** — precomputed per-layer
+  cyclic-member bitmap. `layer_is_cyclic(layer)` used to scan the layer's
+  block list (and each block's cycle bit) on every lane and every cyclic
+  pass; the driver now bakes a `t_layer_cyclic` bitmap into the shared
+  prune-tables buffer once, and the kernels read one bit.
+- **P7 — workgroup sizing (occupancy/quantization).** Clean per-process
+  warm-up matrix on M2 Pro (300 cycles, M lanes):
+
+  | lanes | wg=64 | wg=256 | wg=512 |
+  |---|---|---|---|
+  | 2048 | 0.33 M | 0.33 M | 0.31 M |
+  | 4096 | 0.58 M | **0.59 M** | 0.57 M |
+  | 8192 | 0.72 M | **0.81 M** | 0.75 M |
+  | 12288 | 0.68 M | 0.66 M | **0.73 M** |
+  | 16384 | 0.57 M | 0.57 M | **0.71 M** |
+
+  `driver::default_workgroup_for(lanes)` now picks 64 (<4096), 256 (>=4096),
+  512 (>=12288); a `workgroup` argument of 0 (the new default in all driver
+  entries, and the benchmark when `XEZIM_WORKGROUP` is unset) selects it.
+  Larger threadgroups amortize per-group resource allocation and pack more
+  resident warps; 8192 lanes gains ~12% and 16384 lanes ~25%.
+- **P3 lazy second instruction fetch: tried and reverted.** Skipping the
+  second `vec4` fetch for opcodes that never read `f[3..6]` (driver-generated
+  4-word mask) was measured both ways: always-load (`XEZIM_HI_ALL`) was
+  consistently 2-4% faster at every workgroup size, so the branch/shift cost
+  outweighed the saved fetch. The code was reverted to unconditional load.
+- **P4 packed value/XZ planes: not attempted in this round.** It needs a
+  buffer-layout/readback refactor across both placements and the earlier
+  packed-signal experiment was negative; the workgroup matrix shows the
+  active limiter is residency/latency rather than pure byte traffic, so its
+  expected value is low compared with the workgroup/occupancy change.
+
+Measured on real Ibex hello (release, Memory placement, 4-state, 300 cycles,
+warm pipelines). Before this round = commit `b1de7ac80`:
+
+| lanes | before | after |
+|---|---|---|
+| 4096 | 0.55-0.57 M | **0.59 M** |
+| 8192 | 0.70-0.73 M | **0.78-0.81 M** |
+| 12288 | 0.68-0.69 M | **0.72-0.73 M** |
+| 16384 | 0.55-0.56 M | **0.69-0.71 M** |
+| dynamic IR insns/cycle | 3179.7 | **2896.6** |
+
+Relative to the start of the per-instruction-cost work (commit `bfdfbdbd4`,
+8192 = 0.61 M, 16384 = 0.53 M), 8192 lanes is now ~+33% and 16384 ~+34%.
+Correctness: GPU vs refcpu 0 value / 0 XZ word diffs at 60 and 1000 cycles;
+298/298 lib tests and 113/113 differential tests pass.

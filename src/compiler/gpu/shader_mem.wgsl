@@ -62,6 +62,8 @@ struct Params {
     nba_ht_base: u32,
     nba_ht_size: u32,
     nba_home_base: u32,
+    // Segment offset of the per-layer cyclic-member bitmap in `tables`.
+    t_layer_cyclic: u32,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -194,6 +196,8 @@ const OP_SIGSTORE: u32 = 109u;
 const OP_LOADSIGBRNZ: u32 = 110u;
 const OP_CONCAT3: u32 = 111u;
 const OP_LOADSIG2: u32 = 112u;
+const OP_CONSTSTOREJMP: u32 = 113u;
+const OP_SIGSTORENBA: u32 = 114u;
 const OP_WRANGEFROMW: u32 = 65u;
 const OP_WBITFROMW: u32 = 66u;
 const OP_WFROMN: u32 = 67u;
@@ -1846,7 +1850,6 @@ fn dyn_range_store_nba(sig: u32, lo: u32, val: u32, w: u32, xval: u32) {
     }
 }
 
-// Runs one block for this lane. Returns ST_OK, or a fault status.
 fn run_block(bi: u32) -> u32 {
     let base = bi * 6u;
     let start = blocks[base];
@@ -1856,11 +1859,6 @@ fn run_block(bi: u32) -> u32 {
     loop {
         if (p >= len) {
             break;
-        }
-        guard = guard + 1u;
-        if (guard > 1048576u) {
-            fault_pc = p;
-            return ST_DIVERGED;
         }
         let ip = (start + p) * 2u;
         let i0 = insns[ip];
@@ -1937,6 +1935,21 @@ fn run_block(bi: u32) -> u32 {
                 let off2 = sig_off(f3);
                 rset(f2, sget(off2));
                 rxset(f2, sxget(off2));
+            }
+            case OP_CONSTSTOREJMP: {
+                rset(f0, f1);
+                rxset(f0, 0u);
+                store_sig_pair(f2, f1, 0u, f3);
+                np = f4;
+            }
+            case OP_SIGSTORENBA: {
+                let off = sig_off(f1);
+                let v = sget(off);
+                let ax = sxget(off);
+                rset(f0, v);
+                rxset(f0, ax);
+                push_nba(f2, v & f3, f3);
+                push_nba_xz_narrow(f2, ax & f3, f3);
             }
             case OP_CONST: {
                 rset(f0, f1);
@@ -3164,6 +3177,15 @@ fn run_block(bi: u32) -> u32 {
             fault_pc = p;
             return ST_RAM_OVERFLOW;
         }
+        // Only backward control flow can repeat an instruction; count those
+        // instead of charging every sequential instruction a guard check.
+        if (np <= p) {
+            guard = guard + 1u;
+            if (guard > 1048576u) {
+                fault_pc = p;
+                return ST_DIVERGED;
+            }
+        }
         p = np;
     }
     return ST_OK;
@@ -3234,15 +3256,7 @@ fn wf_run_layer(layer: u32) -> u32 {
 }
 
 fn layer_is_cyclic(layer: u32) -> bool {
-    let lo = tables[P.t_layer_off + layer];
-    let hi = tables[P.t_layer_off + layer + 1u];
-    for (var i: u32 = lo; i < hi; i = i + 1u) {
-        let b = tables[P.t_layer_blocks + i];
-        if (((tables[P.t_cyc_bits + b / 32u] >> (b % 32u)) & 1u) != 0u) {
-            return true;
-        }
-    }
-    return false;
+    return ((tables[P.t_layer_cyclic + layer / 32u] >> (layer % 32u)) & 1u) != 0u;
 }
 
 @compute @workgroup_size(64)

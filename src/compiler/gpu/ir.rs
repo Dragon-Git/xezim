@@ -22,7 +22,7 @@
 
 /// ABI version. Bumped whenever record layout or opcode meaning changes;
 /// a cached program with a different version must be relowered.
-pub const ABI_VERSION: u32 = 22;
+pub const ABI_VERSION: u32 = 23;
 
 /// Shader instruction record width: two 16-byte-aligned `vec4<u32>` words
 /// (`op, f0..f6`) for coalesced 128-bit loads.
@@ -376,6 +376,10 @@ pub enum Op {
     Concat3 = 111,
     /// `LoadSig d1,sig1; LoadSig d2,sig2`: `f=[d1, sig1, d2, sig2, 0]`.
     LoadSig2 = 112,
+    /// `ConstStore ...; Jmp target`: `f=[d, val, sig, mask, target]`.
+    ConstStoreJmp = 113,
+    /// `LoadSig d,sig; StoreNba dst,d,w,mask`: `f=[d, sig, dst, mask]`.
+    SigStoreNba = 114,
 }
 
 impl Op {
@@ -386,7 +390,7 @@ impl Op {
     /// Decode, or `None` for a word this build does not know. A shader that
     /// sees such a word faults instead of skipping it.
     pub fn from_code(code: u32) -> Option<Op> {
-        if code > Op::LoadSig2.code() {
+        if code > Op::SigStoreNba.code() {
             return None;
         }
         // SAFETY-free: the enum is `repr(u32)` with contiguous discriminants

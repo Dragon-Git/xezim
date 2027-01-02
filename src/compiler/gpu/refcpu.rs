@@ -666,6 +666,17 @@ impl<'a> Lane<'a> {
                         self.store_sig_xz(f[2], 0, f[3]);
                     }
                 }
+                Some(Op::ConstStoreJmp) => {
+                    self.regs[f[0] as usize] = f[1];
+                    if four {
+                        self.set_rxz(f[0], 0);
+                    }
+                    self.store_sig(f[2], f[1], f[3]);
+                    if four {
+                        self.store_sig_xz(f[2], 0, f[3]);
+                    }
+                    next = f[4];
+                }
                 Some(Op::SigStore) => {
                     let idx = self.sig_idx(f[1], 0);
                     let v = self.sigs[idx];
@@ -1122,6 +1133,16 @@ impl<'a> Lane<'a> {
                     let v = self.regs[s as usize] & f[3];
                     let x = if four { self.rxz(s) & f[3] } else { 0 };
                     self.push_nba_narrow(f[0], v, f[3], x);
+                }
+                Some(Op::SigStoreNba) => {
+                    let idx = self.sig_idx(f[1], 0);
+                    let v = self.sigs[idx];
+                    let x = if four { self.sigs_xz[idx] } else { 0 };
+                    self.regs[f[0] as usize] = v;
+                    if four {
+                        self.set_rxz(f[0], x);
+                    }
+                    self.push_nba_narrow(f[2], v & f[3], f[3], x & f[3]);
                 }
                 Some(Op::ConstStoreNba) => {
                     if std::env::var_os("XEZIM_REF_DIAG").is_some() {

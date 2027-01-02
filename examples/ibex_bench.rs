@@ -336,7 +336,7 @@ fn main() {
     let wg: u32 = std::env::var("XEZIM_WORKGROUP")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(driver::DEFAULT_WORKGROUP);
+        .unwrap_or(0);
     design.ensure_admitted().expect("admitted");
     let placement = if std::env::var_os("XEZIM_PLACEMENT").is_some() {
         driver::Placement::Private

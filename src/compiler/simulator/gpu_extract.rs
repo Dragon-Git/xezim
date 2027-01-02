@@ -1017,7 +1017,6 @@ impl Simulator {
                             vec![
                                 Insn::new(Op::WLoadSig, [0, *src_id as u32, 0, 0, 0, 0, 0]),
                                 Insn::new(Op::WStore, [*dst_id as u32, 0, 0, 0, 0, 0, 0]),
-                                Insn::new(Op::Halt, [0; 7]),
                             ],
                             words_for(width),
                         )
@@ -1026,7 +1025,6 @@ impl Simulator {
                             vec![
                                 Insn::new(Op::LoadSig, [0, *src_id as u32, 0, 0, 0, 0, 0]),
                                 Insn::new(Op::Store, [*dst_id as u32, 0, mask, 0, 0, 0, 0]),
-                                Insn::new(Op::Halt, [0; 7]),
                             ],
                             0,
                         )
@@ -1139,7 +1137,7 @@ impl Simulator {
             for p in &pending {
                 for insn in &p.insns {
                     let dst = match Op::from_code(insn.op) {
-                        Some(Op::ConstStore) | Some(Op::SigStore) => Some(insn.f[2]),
+                        Some(Op::ConstStore) | Some(Op::ConstStoreJmp) | Some(Op::SigStore) => Some(insn.f[2]),
                         Some(Op::Store)
                         | Some(Op::RangeStore)
                         | Some(Op::WStore)
@@ -1183,6 +1181,7 @@ impl Simulator {
                         | Some(Op::RangeFillNbaW)
                         | Some(Op::RangeStoreNbaW)
                         | Some(Op::RangeStoreNbaDyn) => Some(insn.f[0]),
+                        Some(Op::SigStoreNba) => Some(insn.f[2]),
                         Some(Op::NbaFromElem) | Some(Op::WNbaFromElem) => Some(insn.f[1]),
                         _ => None,
                     };
@@ -1464,9 +1463,6 @@ impl Simulator {
                     }
                     _ => {}
                 }
-            }
-            if !matches!(body.last(), Some(i) if i.op == Op::Halt.code()) {
-                body.push(Insn::new(Op::Halt, [0; 7]));
             }
             let len = body.len() as u32;
             insns.extend(body);

@@ -196,6 +196,14 @@ fn insn_access(
                 writes.push((f[2], lo, hi));
             }
         }
+        Some(Op::SigStoreNba) => {
+            reads.push((f[1], 0, width(f[1]).saturating_sub(1)));
+        }
+        Some(Op::ConstStoreJmp) => {
+            for (lo, hi) in mask_ranges(f[3]) {
+                writes.push((f[2], lo, hi));
+            }
+        }
         Some(Op::SigBit) | Some(Op::SigBitWide) => reads.push((f[1], f[2], f[2])),
         Some(Op::SigRange) | Some(Op::SigRangeWide) => {
             let bits = f[3].count_ones();

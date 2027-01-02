@@ -38,6 +38,7 @@ fn pc_field(op: Op) -> Option<usize> {
         Op::BrFalse | Op::BrNz => Some(1),
         Op::BrSigFalse | Op::LoadSigBrNz => Some(2),
         Op::CaseJmp => Some(3),
+        Op::ConstStoreJmp => Some(4),
         _ => None,
     }
 }
@@ -77,6 +78,16 @@ fn fuse_pair(a: Insn, b: Insn) -> Fusion {
         (Some(Op::LoadSig), Some(Op::BrNz)) if a.f[0] == b.f[0] => Some(Some(Insn::new(
             Op::LoadSigBrNz,
             [a.f[0], a.f[1], b.f[1], 0, 0, 0, 0],
+        ))),
+        // LoadSig d,sig; StoreNba dst,d,w,mask -> SigStoreNba
+        (Some(Op::LoadSig), Some(Op::StoreNba)) if a.f[0] == b.f[1] => Some(Some(Insn::new(
+            Op::SigStoreNba,
+            [a.f[0], a.f[1], b.f[0], b.f[3], 0, 0, 0],
+        ))),
+        // ConstStore d,v,sig,mask; Jmp t -> ConstStoreJmp
+        (Some(Op::ConstStore), Some(Op::Jmp)) => Some(Some(Insn::new(
+            Op::ConstStoreJmp,
+            [a.f[0], a.f[1], a.f[2], a.f[3], b.f[0], 0, 0],
         ))),
         // Const d,v; BrFalse/BrNz d,t -> constant branch fold
         (Some(Op::Const), Some(Op::BrFalse)) if a.f[0] == b.f[0] => {
@@ -198,8 +209,8 @@ fn narrow_access(op: Op) -> (&'static [usize], &'static [usize], &'static [usize
         Op::RangeStoreW | Op::RangeStoreNbaW => (N, &[3], N),
         Op::Const2 => (&[0, 2], N, N),
         Op::ConstLoadSig | Op::LoadSig2 => (&[0, 2], N, N),
-        Op::ConstStore => (&[0], N, N),
-        Op::SigStore => (&[0], N, N),
+        Op::ConstStore | Op::ConstStoreJmp => (&[0], N, N),
+        Op::SigStore | Op::SigStoreNba => (&[0], N, N),
         Op::LoadSigBrNz => (&[0], N, &[0]),
     }
 }
@@ -211,7 +222,7 @@ fn static_sig_write(op: Op) -> Option<usize> {
     match op {
         Op::Store | Op::RangeStore | Op::RangeStoreW | Op::RangeFillW | Op::WStore
         | Op::WRangeStore => Some(0),
-        Op::ConstStore | Op::SigStore => Some(2),
+        Op::ConstStore | Op::ConstStoreJmp | Op::SigStore => Some(2),
         _ => None,
     }
 }
@@ -565,6 +576,9 @@ pub(crate) fn optimize(insns: &mut Vec<Insn>, jump_words: &mut [u32]) {
     rewrite_pass(insns, jump_words, concat_pass);
     rewrite_pass(insns, jump_words, value_pass);
     rewrite_pass(insns, jump_words, value_pass);
+    rewrite_pass(insns, jump_words, pair_pass);
+    // A second pair pass picks up pairs exposed by the first (e.g. a fused
+    // ConstStore followed by Jmp -> ConstStoreJmp).
     rewrite_pass(insns, jump_words, pair_pass);
 }
 

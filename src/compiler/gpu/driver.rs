@@ -42,6 +42,19 @@ pub const ST_FINISH: u32 = 5;
 
 pub const DEFAULT_WORKGROUP: u32 = 64;
 
+/// Workgroup size that measured best on the Metal adapter for large batches:
+/// larger threadgroups amortize per-group scheduling until the workgroup size
+/// caps resident warps. Small batches keep the classic 64-thread group.
+pub fn default_workgroup_for(lanes: u32) -> u32 {
+    if lanes >= 12288 {
+        512
+    } else if lanes >= 4096 {
+        256
+    } else {
+        DEFAULT_WORKGROUP
+    }
+}
+
 #[derive(Debug)]
 pub enum GpuError {
     NoAdapter(String),
@@ -328,6 +341,8 @@ struct Params {
     nba_ht_base: u32,
     nba_ht_size: u32,
     nba_home_base: u32,
+    // Segment offset of the per-layer cyclic-member bitmap in `tables`.
+    t_layer_cyclic: u32,
 }
 
 /// Outcome of one lane after the chunked run finished.
@@ -587,11 +602,12 @@ pub fn run_batch(
     cycles: u32,
     chunk_cycles: u32,
 ) -> Result<(BatchResult, AdapterInfo), GpuError> {
-    run_batch_with_workgroup(program, init, lanes, cycles, chunk_cycles, DEFAULT_WORKGROUP)
+    run_batch_with_workgroup(program, init, lanes, cycles, chunk_cycles, 0)
 }
 
 /// [`run_batch`] with an explicit workgroup size for occupancy A/B measurements.
-/// The default [`DEFAULT_WORKGROUP`] is unchanged; this does not alter program
+/// A `workgroup` of 0 selects [`default_workgroup_for`] (the batch-size tuned
+/// default); any nonzero value is validated and used verbatim. This does not alter program
 /// semantics, buffer bindings or per-instruction state.
 pub fn run_batch_with_workgroup(
     program: &Program,
@@ -652,7 +668,7 @@ pub fn run_batch_with(
         chunk_cycles,
         placement,
         &[],
-        DEFAULT_WORKGROUP,
+        0,
     )
 }
 
@@ -674,7 +690,7 @@ pub fn run_batch_with_commands(
         chunk_cycles,
         placement,
         commands,
-        DEFAULT_WORKGROUP,
+        0,
     )
 }
 
@@ -848,6 +864,11 @@ pub fn run_batch_with_commands_and_workgroup(
     }
     let batch_start = Instant::now();
     let g = gpu()?;
+    let workgroup = if workgroup == 0 {
+        default_workgroup_for(lanes)
+    } else {
+        workgroup
+    };
     validate_workgroup(workgroup, g.info.max_compute_invocations)?;
 
     // Storage-buffer sizing: refuse rather than silently truncate lanes.
@@ -1559,6 +1580,36 @@ pub fn run_batch_with_commands_and_workgroup(
     prune_tables.extend_from_slice(&program.word_readers);
     let t_block_layer = prune_tables.len() as u32;
     prune_tables.extend_from_slice(&program.block_layer);
+    // Per-layer cyclic-member bitmap: derived once here so the kernels do not
+    // re-scan each layer's block list on every lane and pass.
+    let t_layer_cyclic = prune_tables.len() as u32;
+    let n_layers_t = program.max_comb_layer.max(1);
+    let mut layer_cyclic = vec![0u32; ((n_layers_t + 31) / 32) as usize];
+    for l in 0..program.max_comb_layer as usize {
+        let lo = program
+            .layer_block_offs
+            .get(l)
+            .copied()
+            .unwrap_or(0) as usize;
+        let hi = program
+            .layer_block_offs
+            .get(l + 1)
+            .copied()
+            .unwrap_or(0) as usize;
+        let mut cyc = false;
+        for &b in program.layer_blocks.get(lo..hi).unwrap_or(&[]) {
+            let bi = b as usize;
+            if (program.cycle_member_bits.get(bi / 32).copied().unwrap_or(0) >> (bi % 32)) & 1 != 0
+            {
+                cyc = true;
+                break;
+            }
+        }
+        if cyc {
+            layer_cyclic[l / 32] |= 1u32 << (l % 32);
+        }
+    }
+    prune_tables.extend_from_slice(&layer_cyclic);
     let prune_buf = table_buf("xezim-prune-tables", &prune_tables);
     let dirty_words_u32 = ((sig_stride + 31) / 32).max(1);
     // Per-lane regions: dirty, dirty_next (unused), snap-touched,
@@ -1791,6 +1842,7 @@ pub fn run_batch_with_commands_and_workgroup(
             } else {
                 0
             },
+            t_layer_cyclic,
         };
         g.queue
             .write_buffer(&param_buf, 0, bytemuck::bytes_of(&params));
