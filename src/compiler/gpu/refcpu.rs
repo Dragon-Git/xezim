@@ -16,6 +16,8 @@ pub const ST_NBA_OVERFLOW: u32 = 3;
 pub const ST_DIVERGED: u32 = 4;
 /// `$finish`/`$stop` executed: the lane stops at the current cycle.
 pub const ST_FINISH: u32 = 5;
+/// A lane dirtied more packed-RAM pages than its sparse page quota.
+pub const ST_RAM_OVERFLOW: u32 = 6;
 
 /// One lane's outcome, matching the kernel's `lane_info` record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,6 +217,11 @@ struct Lane<'a> {
     nba_xz: Vec<u32>,
     changed: bool,
     overflow: bool,
+    /// Sparse packed-RAM paging mirror: one byte per logical page, the number
+    /// of pool pages allocated so far, and the sticky quota-overflow flag.
+    ram_seen: Vec<u8>,
+    ram_count: u32,
+    ram_overflow: bool,
     fault_pc: u32,
     settle_watch: Vec<u32>,
     /// Wavefront pruning state (empty vectors when pruning is off): signals
@@ -523,10 +530,30 @@ impl<'a> Lane<'a> {
         if r.packed {
             let idx = self.mem_cell(r);
             let live = self.mem_xz[idx];
-            self.mem_xz[idx] = (live & !mask) | (xval & mask);
+            let merged = (live & !mask) | (xval & mask);
+            if merged != live {
+                self.ram_touch(idx);
+                self.mem_xz[idx] = merged;
+            }
         } else {
             self.store_sig_xz(r.sig, xval, mask);
         }
+    }
+
+    /// Account a packed-RAM write to logical word `idx` against the lane's
+    /// page quota; once a fresh page would exceed it the lane faults.
+    fn ram_touch(&mut self, idx: usize) -> bool {
+        let page = idx >> super::ir::RAM_PAGE_SHIFT as usize;
+        if page >= self.ram_seen.len() || self.ram_seen[page] != 0 {
+            return true;
+        }
+        if self.ram_count >= self.p.ram_quota() {
+            self.ram_overflow = true;
+            return false;
+        }
+        self.ram_seen[page] = 1;
+        self.ram_count += 1;
+        true
     }
 
     fn elem_write(&mut self, r: &ElemRef, val: u32, mask: u32) {
@@ -534,6 +561,7 @@ impl<'a> Lane<'a> {
             let idx = self.mem_cell(r);
             let nv = val & mask;
             if self.mem[idx] != nv {
+                self.ram_touch(idx);
                 self.mem[idx] = nv;
                 self.changed = true;
             }
@@ -2005,11 +2033,16 @@ impl<'a> Lane<'a> {
                                     let mem_idx = base + word as usize;
                                     let v = self.wreg_get(f[2], word);
                                     if self.mem[mem_idx] != v {
+                                        self.ram_touch(mem_idx);
                                         self.mem[mem_idx] = v;
                                         self.changed = true;
                                     }
                                     if four {
-                                        self.mem_xz[mem_idx] = self.wxz(f[2], word);
+                                        let xv = self.wxz(f[2], word);
+                                        if self.mem_xz[mem_idx] != xv {
+                                            self.ram_touch(mem_idx);
+                                            self.mem_xz[mem_idx] = xv;
+                                        }
                                     }
                                 }
                             } else {
@@ -2173,6 +2206,10 @@ impl<'a> Lane<'a> {
                     );
                 }
                 return ST_NBA_OVERFLOW;
+            }
+            if self.ram_overflow {
+                self.fault_pc = pc;
+                return ST_RAM_OVERFLOW;
             }
             pc = next;
         }
@@ -2784,7 +2821,11 @@ impl<'a> Lane<'a> {
                     let live = self.mem[idx];
                     let pending = entry[1 + word as usize];
                     let mask = entry[mask_base + word as usize];
-                    self.mem[idx] = (live & !mask) | (pending & mask);
+                    let merged = (live & !mask) | (pending & mask);
+                    if merged != live {
+                        self.ram_touch(idx);
+                        self.mem[idx] = merged;
+                    }
                 }
                 continue;
             }
@@ -2828,7 +2869,11 @@ impl<'a> Lane<'a> {
                         let live = self.mem_xz[idx];
                         let pending = xentry[1 + word as usize];
                         let mask = xentry[mask_base + word as usize];
-                        self.mem_xz[idx] = (live & !mask) | (pending & mask);
+                        let merged = (live & !mask) | (pending & mask);
+                        if merged != live {
+                            self.ram_touch(idx);
+                            self.mem_xz[idx] = merged;
+                        }
                     }
                     continue;
                 }
@@ -2970,6 +3015,9 @@ pub fn run_lane_with_commands(
         nba_xz: Vec::with_capacity(program.nba_cap as usize * program.nba_entry_words() as usize),
         changed: false,
         overflow: false,
+        ram_seen: vec![0u8; program.ram_pages() as usize],
+        ram_count: 0,
+        ram_overflow: false,
         fault_pc: 0,
         settle_watch: Vec::new(),
         dirty: vec![0u32; dirty_words],
@@ -3101,6 +3149,11 @@ pub fn run_lane_with_commands(
             }
         }
         lane.commit_nba();
+        if lane.ram_overflow {
+            status = ST_RAM_OVERFLOW;
+            fault = lane.fault_pc;
+            break 'cycles;
+        }
         let mut settled = false;
         let mut settle_it = 0u32;
         let mut active_blocks = 0u64;

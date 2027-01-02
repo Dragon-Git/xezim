@@ -1066,6 +1066,62 @@ with all-on fastest, while refcpu gains 2-3% from the shorter stream
 refcpu/chain-depth wins; 109/109 differential (including the new LoadSig2
 agreement test) and 295/295 lib unit tests pass.
 
+### 2.4.15 Sparse paged packed RAM: mem_stride 262144 -> 16384 words/lane (ABI 20 -> 21)
+
+Ibex's packed RAM is one genuine segment of 262144 x 32-bit words (1 MiB of
+SRAM), so the logical stride itself cannot shrink. What can shrink is the
+*backing* footprint: each lane only dirties a handful of 4 KiB pages.
+
+**Design (page-table virtualization, semantics-safe and deterministic):**
+
+* Page = 1024 words (`RAM_PAGE_SHIFT = 10`); per-lane quota
+  `RAM_QUOTA_PAGES = 16` pool pages, capped at the logical page count so
+  small-RAM designs never page. `Program::mem_stride` (logical dense stride)
+  is unchanged.
+* `rams` buffer layout: `[0 .. mem_stride)` is the shared read-only init
+  image (uploaded once, 1 MiB); then per-lane pools of `quota * 1024` words
+  (64 KiB/lane, 16x smaller than the old 1 MiB/lane). Only the init image is
+  uploaded; wgpu zero-initialises the rest.
+* Binding 27 (Memory placement only, the 28th of 29) is the page table:
+  per lane `ram_pages` slot entries (0xFFFFFFFF = untouched) followed by the
+  allocated-page count.
+* Untouched pages read straight from the shared init image. The first write
+  to a page allocates a pool slot via the lane's own counter (single thread
+  per lane, no atomics), copies that page's init slice into the slot
+  (copy-on-write; the four-state mask plane allocates in lockstep over the
+  same table), and writes proceed in the slot. Exceeding the quota sets a
+  sticky flag that surfaces as `ST_RAM_OVERFLOW = 6` at the same
+  instruction boundary the NBA-overflow check uses; `refcpu` mirrors the
+  page accounting byte-for-byte (dense host image retained, same status).
+* Readback returns the sparse structures (`BatchResult::ram_init`,
+  `ram_tables`, `ram_pool` + optional `_xz` mirrors); `lane_mem(lane)`
+  materializes a dense logical image on demand, so `BatchResult` no longer
+  allocates 4 GiB of dense host RAM at 4096 lanes.
+
+**Measured (release, Ibex hello, 1000-cycle throughput probes, Memory):**
+
+| lanes | before (dense) | after (sparse) | gain |
+|---|---|---|---|
+| 64 | 4.671 s | 4.640 s | 0.7% |
+| 512 | 5.177 s | 4.922 s | 5.2% |
+| 2048 | 6.743 s (0.30 M lane-cyc/s) | 5.719 s (0.36 M) | 17.9% |
+| 3900 | 10.411 s (0.37 M) | **7.445 s (0.52 M)** | **39.8%** |
+| 4096 | infeasible (4 GiB buffer + readback cap) | **7.939 s (0.52 M)** | newly unlocked |
+
+Upload at 3900 lanes drops 0.907 -> 0.103 s (init 1 MiB + 4 MiB table vs
+3.9 GiB dense image); the merged readback stage and host image shrink by the
+same ~16x. Default `HOST_BATCH_WORDS` (1 GiB) now covers 4096 lanes without
+`XEZIM_HOST_BATCH_WORDS`, and 4096 is bounded only by `DEFAULT_MAX_LANES`.
+The 4096-lane run adds no throughput over 3900 (0.52 M both): waves are
+already saturating the 16-core GPU.
+
+Single-lane latency is unchanged: 20000 cycles 3.980 / 3.979 ms/cycle
+(previous 3.988, within noise), refcpu 0.563 ms/cycle, every run `status=0`
+at `stop_cycle=20000` (Ibex dirties well under the 16-page quota). Tests:
+112/112 differential (new: sparse cross-page/init-copy/lane-isolation,
+17-page quota overflow fault matching refcpu, within-quota success) and
+295/295 lib unit tests pass. ABI 20 -> 21.
+
 
 ## 3. Correctness evidence
 

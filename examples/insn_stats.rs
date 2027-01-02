@@ -110,13 +110,20 @@ fn main() {
     assert!(design.rejected.is_empty(), "{}", design.capability_report());
     let program = &design.program;
     println!(
-        "blocks={} insns={} sig_stride={} n_regs={} reg_words={}",
+        "blocks={} insns={} sig_stride={} n_regs={} reg_words={} mem_stride={}",
         program.blocks.len(),
         program.insns.len(),
         program.sig_stride,
         program.num_regs,
-        program.reg_words
+        program.reg_words,
+        program.mem_stride
     );
+    for (i, seg) in program.mem_segs.iter().enumerate() {
+        println!(
+            "mem_seg {i}: base={} count={} width={} mask={:#x}",
+            seg.base, seg.count, seg.width, seg.mask
+        );
+    }
 
     let mut op_hist: HashMap<String, u64> = HashMap::new();
     let mut pair_hist: HashMap<(String, String), u64> = HashMap::new();

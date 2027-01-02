@@ -3399,10 +3399,13 @@ fn assert_four_state_memory_matches(program: &ir::Program, init: &[u32], label: 
             "{label}: placement {placement:?} signal mask plane differs"
         );
         assert_eq!(
-            batch.mem, ref_mem,
+            batch.lane_mem(0),
+            ref_mem,
             "{label}: placement {placement:?} RAM image differs"
         );
-        let gpu_mem_xz = batch.mem_xz.clone().expect("RAM mask plane read back");
+        let gpu_mem_xz = batch
+            .lane_mem_xz(0)
+            .expect("RAM mask plane read back");
         assert_eq!(
             gpu_mem_xz, ref_mem_xz,
             "{label}: placement {placement:?} RAM mask plane differs"
@@ -6466,3 +6469,132 @@ fn load_sig2_fused_pair_matches_reference() {
 
 
 
+
+/// Sparse packed-RAM paging: writes allocate pool pages seeded from the
+/// shared init image, untouched pages read straight from it, and lanes own
+/// independent page tables.
+#[test]
+fn sparse_ram_pages_copy_init_and_isolate_lanes() {
+    // 3 pages of 8-bit cells; init pattern is non-zero across all pages.
+    let count = 3 * ir::RAM_PAGE_WORDS as usize;
+    let mem_init: Vec<u32> = (0..count).map(|i| ((i * 7 + 3) & 0xFF) as u32).collect();
+    let write_at = |idx: u32, val: u32| {
+        vec![
+            ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Const, [1, val, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::ElemStore, [0, 0, 1, 8, 0, 0, 0]),
+        ]
+    };
+    let mut insns = Vec::new();
+    insns.extend(write_at(0x42, 0x5A)); // page 0
+    insns.extend(write_at(0x450, 0xA5)); // page 1 offset 0x50
+    // Read the written word back, a same-page neighbour (init-seeded copy),
+    // and an untouched page (shared init).
+    insns.extend([
+        ir::Insn::new(ir::Op::Const, [2, 0x42, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemLoad, [0, 2, 3, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [0, 3, u32::MAX, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [4, 0x43, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemLoad, [0, 4, 5, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [1, 5, u32::MAX, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Const, [6, 0x850, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemLoad, [0, 6, 7, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [2, 7, u32::MAX, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
+    ]);
+    let signals = vec![
+        ir::Signal::new(8, false),
+        ir::Signal::new(8, false),
+        ir::Signal::new(8, false),
+    ];
+    let program = packed_program(signals, 8, insns, mem_init.clone());
+    assert_eq!(program.mem_stride as usize, count);
+    assert_eq!(program.ram_pages(), 3);
+    assert_eq!(program.ram_quota(), 3);
+
+    let reference = refcpu::run_lane(&program, &[], 1);
+    assert_eq!(reference.outcome.unwrap().status, refcpu::ST_OK);
+    assert_eq!(reference.signals[0], 0x5A);
+    assert_eq!(reference.signals[1], mem_init[0x43]);
+    assert_eq!(reference.signals[2], mem_init[0x850]);
+
+    let (batch, _info) =
+        driver::run_batch_with(&program, &[Vec::new()], 1, 1, 1, driver::Placement::Memory)
+            .expect("sparse RAM GPU batch");
+    assert_eq!(batch.lanes[0].status, refcpu::ST_OK);
+    assert_eq!(batch.lane_signals(0), reference.signals);
+    assert_eq!(batch.lane_mem(0), reference.mem, "dense lane image differs");
+    // Two pages have been written (0 and 1); page 2 stayed on the shared init.
+    let tbase = 0;
+    assert_eq!(batch.ram_tables[tbase + program.ram_pages() as usize], 2);
+    assert_eq!(batch.ram_pages, 3);
+}
+
+/// Dirtying more distinct pages than the per-lane quota faults with
+/// `ST_RAM_OVERFLOW`, identically in the kernel and the reference lane.
+#[test]
+fn sparse_ram_quota_overflow_faults_like_reference() {
+    let pages = 17usize;
+    let count = pages * ir::RAM_PAGE_WORDS as usize;
+    let mut insns = Vec::new();
+    for page in 0..pages {
+        let idx = (page * ir::RAM_PAGE_WORDS as usize) as u32;
+        insns.extend([
+            ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Const, [1, page as u32 + 1, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::ElemStore, [0, 0, 1, 8, 0, 0, 0]),
+        ]);
+    }
+    insns.push(ir::Insn::new(ir::Op::Halt, [0; 7]));
+    let program = packed_program(Vec::new(), 2, insns, vec![0u32; count]);
+    assert_eq!(program.ram_pages(), 17);
+    assert_eq!(program.ram_quota(), ir::RAM_QUOTA_PAGES);
+
+    let reference = refcpu::run_lane(&program, &[], 1);
+    let ref_status = reference.outcome.unwrap().status;
+    assert_eq!(ref_status, refcpu::ST_RAM_OVERFLOW);
+    let (batch, _info) =
+        driver::run_batch_with(&program, &[Vec::new()], 1, 1, 1, driver::Placement::Memory)
+            .expect("quota overflow GPU batch");
+    assert_eq!(
+        batch.lanes[0].status,
+        ref_status,
+        "kernel and reference must overflow at the same page"
+    );
+    assert_eq!(batch.lane_signals(0), reference.signals);
+}
+
+/// A program that stays within the quota on the same 17-page RAM succeeds.
+#[test]
+fn sparse_ram_within_quota_succeeds_on_large_ram() {
+    let pages = 17usize;
+    let count = pages * ir::RAM_PAGE_WORDS as usize;
+    let mem_init: Vec<u32> = (0..count).map(|i| (i & 0x7F) as u32).collect();
+    let mut insns = Vec::new();
+    // Dirty exactly the quota (16) pages, touching the last page read-only.
+    for page in 0..ir::RAM_QUOTA_PAGES {
+        let idx = page * ir::RAM_PAGE_WORDS;
+        insns.extend([
+            ir::Insn::new(ir::Op::Const, [0, idx, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::Const, [1, 0x11, 0, 0, 0, 0, 0]),
+            ir::Insn::new(ir::Op::ElemStore, [0, 0, 1, 8, 0, 0, 0]),
+        ]);
+    }
+    // Read the untouched 17th page from the shared init image.
+    insns.extend([
+        ir::Insn::new(ir::Op::Const, [2, (16 * ir::RAM_PAGE_WORDS) as u32, 0, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::ElemLoad, [0, 2, 3, 8, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Store, [0, 3, u32::MAX, 0, 0, 0, 0]),
+        ir::Insn::new(ir::Op::Halt, [0; 7]),
+    ]);
+    let program = packed_program(vec![ir::Signal::new(8, false)], 4, insns, mem_init.clone());
+    let reference = refcpu::run_lane(&program, &[], 1);
+    assert_eq!(reference.outcome.unwrap().status, refcpu::ST_OK);
+    assert_eq!(reference.signals[0], mem_init[16 * ir::RAM_PAGE_WORDS as usize]);
+    let (batch, _info) =
+        driver::run_batch_with(&program, &[Vec::new()], 1, 1, 1, driver::Placement::Memory)
+            .expect("within-quota GPU batch");
+    assert_eq!(batch.lanes[0].status, refcpu::ST_OK);
+    assert_eq!(batch.lane_signals(0), reference.signals);
+    assert_eq!(batch.lane_mem(0), reference.mem);
+}

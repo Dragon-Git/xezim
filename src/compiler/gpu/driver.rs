@@ -292,6 +292,11 @@ struct Params {
     d_layer_len: u32,
     d_layer_blocks: u32,
     private_regs: u32,
+    // Sparse packed-RAM paging: logical pages per lane, the per-lane pool
+    // quota in pages, and pool words backing one lane (quota * page words).
+    ram_pages: u32,
+    ram_quota: u32,
+    ram_pool_stride: u32,
 }
 
 /// Outcome of one lane after the chunked run finished.
@@ -350,24 +355,42 @@ pub struct BatchTiming {
 }
 
 /// Result of a batch run: the final signal image for every lane plus its
-/// status.
+/// status. Packed RAM is returned in its sparse paged form (shared init image,
+/// per-lane page table and page pool); [`BatchResult::lane_mem`] materializes
+/// one lane's dense logical image on demand.
 pub struct BatchResult {
     pub lanes: Vec<LaneOutcome>,
     /// `lanes * sig_stride` words, lane-major (one `u32` word per signal bit chunk).
     pub signals: Vec<u32>,
     /// Words in one lane's signal image (`Program::sig_stride`).
     pub sig_stride: u32,
-    /// `lanes * mem_stride` words, lane-major packed RAM image.
-    pub mem: Vec<u32>,
-    /// Words in one lane's RAM image (`Program::mem_stride`).
+    /// Logical packed-RAM stride per lane in words (`Program::mem_stride`);
+    /// the size of a dense [`BatchResult::lane_mem`] image.
     pub mem_stride: u32,
+    /// Shared packed-RAM init image (`mem_stride` words).
+    pub ram_init: Vec<u32>,
+    /// Four-state mask mirror of [`BatchResult::ram_init`]; `None` two-state.
+    pub ram_init_xz: Option<Vec<u32>>,
+    /// Page-table readback: per lane `ram_pages` slot entries (0xFFFFFFFF =
+    /// page untouched, reads come from the init image) followed by the lane's
+    /// allocated-page count.
+    pub ram_tables: Vec<u32>,
+    /// Page-pool readback: `lanes * ram_pool_stride` words.
+    pub ram_pool: Vec<u32>,
+    /// Logical RAM pages per lane (`Program::ram_pages`).
+    pub ram_pages: u32,
+    /// Per-lane pool page quota in force (`Program::ram_quota`).
+    pub ram_quota: u32,
+    /// Pool words backing one lane (`ram_quota * RAM_PAGE_WORDS`).
+    pub ram_pool_stride: u32,
     /// Checker failures recorded for each lane, in command order.
     pub check_failures: Vec<Vec<CheckFailure>>,
     /// Parallel unknown-mask mirror of [`BatchResult::signals`]; `None` on the
     /// two-state path, where no mask plane is allocated, uploaded or read back.
     pub signals_xz: Option<Vec<u32>>,
-    /// Parallel unknown-mask mirror of [`BatchResult::mem`]; `None` two-state.
-    pub mem_xz: Option<Vec<u32>>,
+    /// Four-state mask mirror of [`BatchResult::ram_pool`] (same sparse
+    /// layout); `None` on the two-state path.
+    pub ram_pool_xz: Option<Vec<u32>>,
     /// Host-side cold/warm batch phase timings.
     pub timing: BatchTiming,
 }
@@ -378,9 +401,46 @@ impl BatchResult {
         &self.signals[lane * n..(lane + 1) * n]
     }
 
-    pub fn lane_mem(&self, lane: usize) -> &[u32] {
+    /// Materialize one lane's dense logical packed-RAM image: the shared init
+    /// image overlaid with the lane's allocated pool pages.
+    pub fn lane_mem(&self, lane: usize) -> Vec<u32> {
+        self.lane_plane(lane, &self.ram_init, &self.ram_pool)
+    }
+
+    /// Four-state mirror of [`BatchResult::lane_mem`]; `None` two-state.
+    pub fn lane_mem_xz(&self, lane: usize) -> Option<Vec<u32>> {
+        let init = self.ram_init_xz.as_ref()?;
+        // A program without packed RAM has no pool words; the mask image is
+        // then just the (empty) init image.
+        let pool: &[u32] = self.ram_pool_xz.as_deref().unwrap_or(&[]);
+        Some(self.lane_plane(lane, init, pool))
+    }
+
+    fn lane_plane(&self, lane: usize, init: &[u32], pool: &[u32]) -> Vec<u32> {
         let n = self.mem_stride as usize;
-        &self.mem[lane * n..(lane + 1) * n]
+        let mut dense = vec![0u32; n];
+        let init_n = init.len().min(n);
+        dense[..init_n].copy_from_slice(&init[..init_n]);
+        if self.ram_pages == 0 || self.ram_pool_stride == 0 {
+            return dense;
+        }
+        let stride = self.ram_pool_stride as usize;
+        let page_words = crate::compiler::gpu::ir::RAM_PAGE_WORDS as usize;
+        let tbase = lane * (self.ram_pages as usize + 1);
+        for page in 0..self.ram_pages as usize {
+            let slot = self.ram_tables[tbase + page];
+            if slot == 0xFFFF_FFFF || slot >= self.ram_quota {
+                continue;
+            }
+            let dst = page * page_words;
+            let len = n.saturating_sub(dst).min(page_words);
+            if len == 0 {
+                continue;
+            }
+            let src = lane * stride + slot as usize * page_words;
+            dense[dst..dst + len].copy_from_slice(&pool[src..src + len]);
+        }
+        dense
     }
 }
 
@@ -633,11 +693,17 @@ pub fn run_batch_with_commands_and_workgroup(
         .filter(|command| matches!(command, Command::Check { .. }))
         .count() as u32;
     let failure_stride = 1 + n_checks * FAILURE_WORDS;
+    // Sparse packed-RAM paging geometry (identical in the Memory kernel and
+    // the refcpu oracle): each lane backs at most `ram_quota` pages in a pool;
+    // untouched pages read from the shared init image.
+    let ram_pages = program.ram_pages();
+    let ram_quota = program.ram_quota();
+    let ram_pool_stride = program.ram_pool_stride();
     let host_xz_lane_words = if program.four_state {
         program.sig_xz_stride() as u64
             + program.narrow_reg_xz_words() as u64
             + program.wreg_xz_stride() as u64
-            + program.mem_xz_stride() as u64
+            + ram_pool_stride as u64
             + program.nba_stride() as u64
     } else {
         0
@@ -652,7 +718,7 @@ pub fn run_batch_with_commands_and_workgroup(
     };
     let host_edge_lane_words = edge_words as u64;
     let host_lane_words = program.sig_stride as u64
-        + program.mem_stride as u64
+        + (ram_pool_stride + ram_pages + 1) as u64
         + failure_stride as u64
         + host_xz_lane_words
         + host_edge_lane_words;
@@ -691,14 +757,19 @@ pub fn run_batch_with_commands_and_workgroup(
     let need_jump = program.jump_words.len() as u64;
     let need_elem = program.elem_words.len() as u64;
     let need_mem_meta = program.mem_segs.len() as u64 * 4u64;
-    let need_mem = lanes as u64 * program.mem_stride as u64;
+    let need_mem = program.mem_stride as u64 + lanes as u64 * ram_pool_stride as u64;
+    let need_ram_tables = lanes as u64 * (ram_pages as u64 + 1);
     let need_meta = n_sigs as u64 * 2u64;
     let need_commands = command_words.len() as u64;
     let need_failures = lanes as u64 * failure_stride as u64;
     let need_sigs_xz = lanes as u64 * program.sig_xz_stride() as u64;
     let need_regs_xz = lanes as u64 * program.narrow_reg_xz_words() as u64;
     let need_wregs_xz = lanes as u64 * program.wreg_xz_stride() as u64;
-    let need_mem_xz = lanes as u64 * program.mem_xz_stride() as u64;
+    let need_mem_xz = if program.four_state {
+        program.mem_stride as u64 + lanes as u64 * ram_pool_stride as u64
+    } else {
+        0
+    };
     let need_nba_xz = lanes as u64 * program.nba_stride() as u64;
     let need_edge = lanes as u64 * edge_words as u64;
     for (what, need) in [
@@ -714,6 +785,7 @@ pub fn run_batch_with_commands_and_workgroup(
         ("element pool", need_elem),
         ("RAM metadata", need_mem_meta),
         ("packed RAM", need_mem),
+        ("RAM page table", need_ram_tables),
         ("command records", need_commands),
         ("checker failures", need_failures),
         ("signal unknown masks", need_sigs_xz),
@@ -742,27 +814,15 @@ pub fn run_batch_with_commands_and_workgroup(
     for seg in &program.mem_segs {
         mem_meta_words.extend_from_slice(&[seg.base, seg.count, seg.width, seg.mask]);
     }
-    let mut mem_image = vec![0u32; lanes as usize * mem_stride as usize];
-    for lane in 0..lanes as usize {
-        let base = lane * mem_stride as usize;
-        mem_image[base..base + program.mem_init.len()].copy_from_slice(&program.mem_init);
-    }
     // Unknown-mask plane mirrors. Two-state: every plane stays a one-word zero
     // dummy bound to the matching binding; the per-lane arrays below are empty.
     let mut sig_xz_image: Vec<u32> = Vec::new();
-    let mut mem_xz_image: Vec<u32> = Vec::new();
     if program.four_state {
         sig_xz_image = vec![0u32; lanes as usize * program.sig_xz_stride() as usize];
         for lane in 0..lanes as usize {
             let base = lane * program.sig_xz_stride() as usize;
             sig_xz_image[base..base + program.sig_xz_init.len()]
                 .copy_from_slice(&program.sig_xz_init);
-        }
-        mem_xz_image = vec![0u32; lanes as usize * program.mem_xz_stride() as usize];
-        for lane in 0..lanes as usize {
-            let base = lane * program.mem_xz_stride() as usize;
-            mem_xz_image[base..base + program.mem_xz_init.len()]
-                .copy_from_slice(&program.mem_xz_init);
         }
     }
 
@@ -895,6 +955,10 @@ pub fn run_batch_with_commands_and_workgroup(
             // Wavefront pruning: packed read-only tables + per-lane dirty
             // bitmap (both placements).
             bgl_entries.extend([storage(24, true), storage(25, false)]);
+            if placement == Placement::Memory {
+                // Sparse packed-RAM page table (binding 27), Memory kernel only.
+                bgl_entries.push(storage(27, false));
+            }
             if placement == Placement::Private {
                 // Private kernel keeps its layered-settle snapshot planes in
                 // a storage buffer (binding 26) instead of a private array:
@@ -1090,17 +1154,37 @@ pub fn run_batch_with_commands_and_workgroup(
         }),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     });
-    let mem_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    // Sparse packed-RAM image: the shared init image at [0..mem_stride),
+    // then per-lane page pools of `ram_pool_stride` words. Only the init
+    // region is uploaded; pools start zeroed and allocate on first write.
+    let ram_words = program.mem_stride as u64 + lanes as u64 * ram_pool_stride as u64;
+    let mem_buf = g.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("xezim-mem"),
-        contents: bytemuck::cast_slice(if mem_image.is_empty() {
-            &[0u32]
-        } else {
-            &mem_image
-        }),
+        size: ram_words.max(1) * 4,
         usage: wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
     });
+    if program.mem_stride > 0 {
+        g.queue
+            .write_buffer(&mem_buf, 0, bytemuck::cast_slice(&program.mem_init));
+    }
+    // Page table + per-lane allocated-page counts: `ram_pages` slot entries
+    // (0xFFFFFFFF = page untouched) followed by the count.
+    let mut ram_tables_init: Vec<u32> = Vec::new();
+    if ram_pages > 0 {
+        ram_tables_init = vec![0xFFFF_FFFFu32; lanes as usize * ram_pages as usize];
+        ram_tables_init.resize(lanes as usize * (ram_pages as usize + 1), 0);
+    }
+    let ram_tables_buf = buf(
+        "xezim-ram-tables",
+        if ram_tables_init.is_empty() {
+            &[0u32]
+        } else {
+            &ram_tables_init[..]
+        },
+    );
     let command_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("xezim-commands"),
         contents: bytemuck::cast_slice(if command_words.is_empty() {
@@ -1176,24 +1260,19 @@ pub fn run_batch_with_commands_and_workgroup(
         dummy_mask_buf.clone()
     };
     let mem_xz_buf = if program.four_state {
-        if mem_xz_image.is_empty() {
-            g.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("xezim-mem-xz"),
-                size: 4,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        } else {
-            g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("xezim-mem-xz"),
-                contents: bytemuck::cast_slice(&mem_xz_image),
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-            })
+        let b = g.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("xezim-mem-xz"),
+            size: ram_words.max(1) * 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        if program.mem_stride > 0 {
+            g.queue
+                .write_buffer(&b, 0, bytemuck::cast_slice(&program.mem_xz_init));
         }
+        b
     } else {
         dummy_mask_buf.clone()
     };
@@ -1435,6 +1514,12 @@ pub fn run_batch_with_commands_and_workgroup(
         binding: 25,
         resource: dirty_buf.as_entire_binding(),
     });
+    if placement == Placement::Memory {
+        bind_group_entries.push(wgpu::BindGroupEntry {
+            binding: 27,
+            resource: ram_tables_buf.as_entire_binding(),
+        });
+    }
     if placement == Placement::Private {
         bind_group_entries.push(wgpu::BindGroupEntry {
             binding: 26,
@@ -1504,6 +1589,9 @@ pub fn run_batch_with_commands_and_workgroup(
             d_layer_len,
             d_layer_blocks,
             private_regs: layout.private_regs,
+            ram_pages,
+            ram_quota,
+            ram_pool_stride,
         };
         g.queue
             .write_buffer(&param_buf, 0, bytemuck::bytes_of(&params));
@@ -1534,21 +1622,32 @@ pub fn run_batch_with_commands_and_workgroup(
     // `BatchResult` two-state fields are unchanged.
     let sig_bytes = sig_image.len() as u64 * 4;
     let info_bytes = lanes as u64 * 3 * 4;
-    let mem_bytes = mem_image.len() as u64 * 4;
     let failure_bytes = failure_image.len() as u64 * 4;
     let sig_xz_bytes = if program.four_state {
         sig_xz_image.len() as u64 * 4
     } else {
         0
     };
-    let mem_xz_bytes = if program.four_state {
-        mem_xz_image.len() as u64 * 4
+    let ram_pool_bytes = lanes as u64 * ram_pool_stride as u64 * 4;
+    let ram_pool_xz_bytes = if program.four_state {
+        ram_pool_bytes
+    } else {
+        0
+    };
+    let ram_tables_bytes = if ram_pages > 0 {
+        lanes as u64 * (ram_pages as u64 + 1) * 4
     } else {
         0
     };
     let stage = g.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("xezim-readback"),
-        size: sig_bytes + info_bytes + mem_bytes + failure_bytes + sig_xz_bytes + mem_xz_bytes,
+        size: sig_bytes
+            + info_bytes
+            + failure_bytes
+            + sig_xz_bytes
+            + ram_pool_bytes
+            + ram_pool_xz_bytes
+            + ram_tables_bytes,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -1557,31 +1656,40 @@ pub fn run_batch_with_commands_and_workgroup(
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("xezim-gpu-readback"),
         });
-    enc.copy_buffer_to_buffer(&sig_buf, 0, &stage, 0, sig_bytes);
-    enc.copy_buffer_to_buffer(&info_buf, 0, &stage, sig_bytes, info_bytes);
-    enc.copy_buffer_to_buffer(&mem_buf, 0, &stage, sig_bytes + info_bytes, mem_bytes);
-    enc.copy_buffer_to_buffer(
-        &failure_buf,
-        0,
-        &stage,
-        sig_bytes + info_bytes + mem_bytes,
-        failure_bytes,
-    );
+    let mut off = 0u64;
+    enc.copy_buffer_to_buffer(&sig_buf, 0, &stage, off, sig_bytes);
+    off += sig_bytes;
+    enc.copy_buffer_to_buffer(&info_buf, 0, &stage, off, info_bytes);
+    off += info_bytes;
+    enc.copy_buffer_to_buffer(&failure_buf, 0, &stage, off, failure_bytes);
+    off += failure_bytes;
     if program.four_state {
+        enc.copy_buffer_to_buffer(&sig_xz_buf, 0, &stage, off, sig_xz_bytes);
+        off += sig_xz_bytes;
+    }
+    if ram_pool_bytes > 0 {
+        // Pool region only: the shared init image is already on the host.
         enc.copy_buffer_to_buffer(
-            &sig_xz_buf,
-            0,
+            &mem_buf,
+            program.mem_stride as u64 * 4,
             &stage,
-            sig_bytes + info_bytes + mem_bytes + failure_bytes,
-            sig_xz_bytes,
+            off,
+            ram_pool_bytes,
         );
+        off += ram_pool_bytes;
+    }
+    if ram_pool_xz_bytes > 0 {
         enc.copy_buffer_to_buffer(
             &mem_xz_buf,
-            0,
+            program.mem_stride as u64 * 4,
             &stage,
-            sig_bytes + info_bytes + mem_bytes + failure_bytes + sig_xz_bytes,
-            mem_xz_bytes,
+            off,
+            ram_pool_xz_bytes,
         );
+        off += ram_pool_xz_bytes;
+    }
+    if ram_tables_bytes > 0 {
+        enc.copy_buffer_to_buffer(&ram_tables_buf, 0, &stage, off, ram_tables_bytes);
     }
     g.queue.submit(Some(enc.finish()));
 
@@ -1602,24 +1710,39 @@ pub fn run_batch_with_commands_and_workgroup(
         .map_err(|e| GpuError::Device(format!("get_mapped_range: {e:?}")))?;
     let words: &[u32] = bytemuck::cast_slice(&mapped);
     let signals = words[..sig_image.len()].to_vec();
-    let info_start = sig_image.len();
-    let info = &words[info_start..info_start + info_words.len()];
-    let mem_end = info_start + info_words.len();
-    let mem = words[mem_end..mem_end + mem_image.len()].to_vec();
-    let failure_start = mem_end + mem_image.len();
-    let failure_words = &words[failure_start..failure_start + failure_image.len()];
+    let mut pos = sig_image.len();
+    let info = &words[pos..pos + info_words.len()];
+    pos += info_words.len();
+    let failure_words = &words[pos..pos + failure_image.len()];
+    pos += failure_image.len();
     let signals_xz = if program.four_state {
-        let xz_sig_start = failure_start + failure_image.len();
-        Some(words[xz_sig_start..xz_sig_start + sig_xz_image.len()].to_vec())
+        let v = words[pos..pos + sig_xz_image.len()].to_vec();
+        pos += sig_xz_image.len();
+        Some(v)
     } else {
         None
     };
-    let mem_xz = if program.four_state {
-        let xz_sig_start = failure_start + failure_image.len();
-        let xz_mem_start = xz_sig_start + sig_xz_image.len();
-        Some(words[xz_mem_start..xz_mem_start + mem_xz_image.len()].to_vec())
+    let ram_pool = if ram_pool_bytes > 0 {
+        let n = lanes as usize * ram_pool_stride as usize;
+        let v = words[pos..pos + n].to_vec();
+        pos += n;
+        v
+    } else {
+        Vec::new()
+    };
+    let ram_pool_xz = if ram_pool_xz_bytes > 0 {
+        let n = lanes as usize * ram_pool_stride as usize;
+        let v = words[pos..pos + n].to_vec();
+        pos += n;
+        Some(v)
     } else {
         None
+    };
+    let ram_tables = if ram_tables_bytes > 0 {
+        let n = lanes as usize * (ram_pages as usize + 1);
+        words[pos..pos + n].to_vec()
+    } else {
+        Vec::new()
     };
     let mut outcomes = Vec::with_capacity(lanes as usize);
     let mut check_failures: Vec<Vec<CheckFailure>> = Vec::with_capacity(lanes as usize);
@@ -1663,11 +1786,21 @@ pub fn run_batch_with_commands_and_workgroup(
             lanes: outcomes,
             signals,
             sig_stride,
-            mem,
             mem_stride,
+            ram_init: program.mem_init.clone(),
+            ram_init_xz: if program.four_state {
+                Some(program.mem_xz_init.clone())
+            } else {
+                None
+            },
+            ram_tables,
+            ram_pool,
+            ram_pages,
+            ram_quota,
+            ram_pool_stride,
             check_failures,
             signals_xz,
-            mem_xz,
+            ram_pool_xz,
             timing,
         },
         g.info.clone(),

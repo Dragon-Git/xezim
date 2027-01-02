@@ -22,11 +22,24 @@
 
 /// ABI version. Bumped whenever record layout or opcode meaning changes;
 /// a cached program with a different version must be relowered.
-pub const ABI_VERSION: u32 = 20;
+pub const ABI_VERSION: u32 = 21;
 
 /// Shader instruction record width: two 16-byte-aligned `vec4<u32>` words
-/// (`op, f0..f4` plus 2 padding words) for coalesced 128-bit loads.
+/// (`op, f0..f6`) for coalesced 128-bit loads.
 pub const INSN_WORDS: usize = 8;
+
+/// Sparse packed-RAM paging: page size is `1 << RAM_PAGE_SHIFT` logical words
+/// (4 KiB at 10). A lane allocates a physical pool slot on the first write to
+/// a page (copying that page's shared init image) and reads untouched pages
+/// straight from the shared init region, so a lane's *backing* footprint is
+/// `quota` pages instead of the full logical stride.
+pub const RAM_PAGE_SHIFT: u32 = 10;
+/// Logical words per RAM page.
+pub const RAM_PAGE_WORDS: u32 = 1 << RAM_PAGE_SHIFT;
+/// Per-lane dirty-page quota: a lane may allocate at most this many pool
+/// pages; touching one more page faults with `ST_RAM_OVERFLOW`. Designs whose
+/// logical stride fits in the quota never page at all (dense-equivalent).
+pub const RAM_QUOTA_PAGES: u32 = 16;
 
 /// Maximum number of lanes the host will allocate in one batch by default.
 /// The actual limit is further bounded by adapter buffer limits.
@@ -615,6 +628,26 @@ impl Program {
     /// per RAM value word, stride equal to [`Program::mem_stride`].
     pub fn mem_xz_stride(&self) -> u32 {
         self.mem_stride
+    }
+
+    /// Logical RAM pages per lane (0 when the program has no packed RAM).
+    pub fn ram_pages(&self) -> u32 {
+        if self.mem_stride == 0 {
+            0
+        } else {
+            self.mem_stride.div_ceil(RAM_PAGE_WORDS)
+        }
+    }
+
+    /// Per-lane page quota actually in force: the smaller of the logical page
+    /// count and [`RAM_QUOTA_PAGES`], so small RAMs never fault on paging.
+    pub fn ram_quota(&self) -> u32 {
+        self.ram_pages().min(RAM_QUOTA_PAGES)
+    }
+
+    /// Physical pool words backing one lane: `quota` pages.
+    pub fn ram_pool_stride(&self) -> u32 {
+        self.ram_quota().saturating_mul(RAM_PAGE_WORDS)
     }
 
     /// Words occupied by one NBA queue entry. Each entry stores the signal id,

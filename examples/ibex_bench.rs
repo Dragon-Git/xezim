@@ -301,11 +301,15 @@ fn main() {
             .expect("gpu batch");
         let dt = t.elapsed();
         let lane_cycles = lanes as f64 * tp_cycles as f64;
+        let tm = &batch.timing;
         println!(
-            "gpu throughput lanes={lanes} cycles={tp_cycles}: wall={:.3} s -> {:.2} M lane-cycles/s (status lane0={})",
+            "gpu throughput lanes={lanes} cycles={tp_cycles}: wall={:.3} s -> {:.2} M lane-cycles/s (status lane0={}) [upload {:.3} dispatch {:.3} readback {:.3}]",
             dt.as_secs_f64(),
             lane_cycles / dt.as_secs_f64() / 1e6,
-            batch.lanes[0].status
+            batch.lanes[0].status,
+            tm.upload.as_secs_f64(),
+            tm.dispatch.as_secs_f64(),
+            tm.readback.as_secs_f64(),
         );
     }
 

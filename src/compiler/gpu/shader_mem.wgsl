@@ -48,6 +48,11 @@ struct Params {
     d_layer_len: u32,
     d_layer_blocks: u32,
     private_regs: u32,
+    // Sparse packed-RAM paging (binding 27): logical pages per lane, the
+    // per-lane pool page quota, and pool words backing one lane.
+    ram_pages: u32,
+    ram_quota: u32,
+    ram_pool_stride: u32,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -94,6 +99,9 @@ struct Params {
 // (dirty + dirty_next, `dirty_stride` words per lane).
 @group(0) @binding(24) var<storage, read> tables: array<u32>;
 @group(0) @binding(25) var<storage, read_write> prune_dirty: array<u32>;
+// Sparse packed-RAM page table: per lane, `ram_pages` slot entries (0xFFFFFFFF
+// = absent) followed by the lane's allocated-page count.
+@group(0) @binding(27) var<storage, read_write> ram_tables: array<u32>;
 
 const CMD_POKE: u32 = 0u;
 const CMD_CHECK: u32 = 1u;
@@ -213,6 +221,10 @@ const OP_WSUB64: u32 = 97u;
 const OP_WCMP64: u32 = 98u;
 const OP_WNEG64: u32 = 99u;
 
+const ST_RAM_OVERFLOW: u32 = 6u;
+const RAM_PAGE_SHIFT: u32 = 10u;
+const RAM_PAGE_WORDS: u32 = 1024u;
+const RAM_PAGE_MASK: u32 = 1023u;
 const ST_OK: u32 = 0u;
 const ST_FAULT: u32 = 1u;
 const ST_SETTLE: u32 = 2u;
@@ -240,6 +252,7 @@ var<private> changed: u32;
 var<private> round_changed: u32;
 var<private> nba_len: u32;
 var<private> overflow: u32;
+var<private> ram_over: u32;
 var<private> fault_pc: u32;
 var<private> fail_n: u32;
 var<private> oldw: array<u32, MAX_WREG_WORDS>;
@@ -545,20 +558,20 @@ fn poison_binary(d: u32, a: u32, b: u32, mask: u32) {
     }
 }fn mxget(seg: u32, slot: u32) -> u32 {
     if (four() == 0u) { return 0u; }
-    return rams_xz[lane * P.mem_stride + mem_cell(seg, slot)];
+    return mram_read(mem_cell(seg, slot));
 }
 fn mxget_word(seg: u32, slot: u32, word: u32) -> u32 {
     if (four() == 0u) { return 0u; }
-    return rams_xz[lane * P.mem_stride + mem_cell(seg, slot) + word];
+    return mram_read(mem_cell(seg, slot) + word);
 }
 fn mxset(seg: u32, slot: u32, v: u32) {
     if (four() != 0u) {
-        rams_xz[lane * P.mem_stride + mem_cell(seg, slot)] = v;
+        mram_write(mem_cell(seg, slot), v);
     }
 }
 fn mxset_word(seg: u32, slot: u32, word: u32, v: u32) {
     if (four() != 0u) {
-        rams_xz[lane * P.mem_stride + mem_cell(seg, slot) + word] = v;
+        mram_write(mem_cell(seg, slot) + word, v);
     }
 }
 fn elem_xz(r: ElemRef) -> u32 {
@@ -646,14 +659,80 @@ fn mem_words(seg: u32) -> u32 {
 fn mem_cell(seg: u32, slot: u32) -> u32 {
     return mem_meta[seg * 4u] + slot * mem_words(seg);
 }
+// ---- Sparse packed-RAM paging ------------------------------------------
+// `rams[0..mem_stride)` is the shared read-only init image; each lane's pool
+// follows at `mem_stride + lane * ram_pool_stride` (quota pages). A logical
+// word maps to the lane's pool slot once its page has been written, else to
+// the shared init word. `rams_xz` mirrors the same layout on the four-state
+// path; a page allocates in both planes in lockstep.
+fn ram_tbase() -> u32 {
+    return lane * (P.ram_pages + 1u);
+}
+fn ram_read(idx: u32) -> u32 {
+    let slot = ram_tables[ram_tbase() + (idx >> RAM_PAGE_SHIFT)];
+    if (slot == 0xFFFFFFFFu) {
+        return rams[idx];
+    }
+    return rams[P.mem_stride + lane * P.ram_pool_stride
+        + (slot << RAM_PAGE_SHIFT) + (idx & RAM_PAGE_MASK)];
+}
+// Ensure `idx`'s page has a pool slot, then return the physical word index
+// for writing (0xFFFFFFFF when the lane's page quota is exhausted).
+fn ram_touch(idx: u32) -> u32 {
+    let page = idx >> RAM_PAGE_SHIFT;
+    let tb = ram_tbase();
+    var slot = ram_tables[tb + page];
+    if (slot == 0xFFFFFFFFu) {
+        let count = ram_tables[tb + P.ram_pages];
+        if (count >= P.ram_quota) {
+            ram_over = 1u;
+            return 0xFFFFFFFFu;
+        }
+        slot = count;
+        ram_tables[tb + P.ram_pages] = count + 1u;
+        ram_tables[tb + page] = slot;
+        // Copy-on-write: seed the fresh pool page from the shared init image.
+        let src = page << RAM_PAGE_SHIFT;
+        let dst = P.mem_stride + lane * P.ram_pool_stride + (slot << RAM_PAGE_SHIFT);
+        let n = min(RAM_PAGE_WORDS, P.mem_stride - src);
+        for (var w: u32 = 0u; w < n; w = w + 1u) {
+            rams[dst + w] = rams[src + w];
+            if (four() != 0u) {
+                rams_xz[dst + w] = rams_xz[src + w];
+            }
+        }
+    }
+    return P.mem_stride + lane * P.ram_pool_stride
+        + (slot << RAM_PAGE_SHIFT) + (idx & RAM_PAGE_MASK);
+}
+fn ram_write(idx: u32, v: u32) -> bool {
+    let phys = ram_touch(idx);
+    if (phys == 0xFFFFFFFFu) { return false; }
+    rams[phys] = v;
+    return true;
+}
+fn mram_read(idx: u32) -> u32 {
+    let slot = ram_tables[ram_tbase() + (idx >> RAM_PAGE_SHIFT)];
+    if (slot == 0xFFFFFFFFu) {
+        return rams_xz[idx];
+    }
+    return rams_xz[P.mem_stride + lane * P.ram_pool_stride
+        + (slot << RAM_PAGE_SHIFT) + (idx & RAM_PAGE_MASK)];
+}
+fn mram_write(idx: u32, v: u32) {
+    let phys = ram_touch(idx);
+    if (phys == 0xFFFFFFFFu) { return; }
+    rams_xz[phys] = v;
+}
 fn mem_get(seg: u32, slot: u32) -> u32 {
-    return rams[lane * P.mem_stride + mem_cell(seg, slot)];
+    return ram_read(mem_cell(seg, slot));
 }
 fn mem_set(seg: u32, slot: u32, value: u32) {
-    let idx = lane * P.mem_stride + mem_cell(seg, slot);
-    if rams[idx] != value {
-        rams[idx] = value;
-        changed = 1u;
+    let idx = mem_cell(seg, slot);
+    if (ram_read(idx) != value) {
+        if (ram_write(idx, value)) {
+            changed = 1u;
+        }
     }
 }
 fn packed_target(seg: u32, slot: u32) -> u32 {
@@ -817,11 +896,7 @@ fn push_nba_wide_packed_src(dst: u32, r: ElemRef) {
     let cell = mem_cell(r.seg, r.slot);
     nset(base, dst);
     for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
-        let v = select(
-            0u,
-            rams[lane * P.mem_stride + cell + word],
-            word < mw,
-        );
+        let v = select(0u, ram_read(cell + word), word < mw);
         nset(base + 1u + word, v);
         nset(nba_mask_base(base) + word, select(0u, 0xFFFFFFFFu, word < mw));
     }
@@ -897,11 +972,14 @@ fn commit_nba() {
             let mw = mem_words(seg);
             let cell = mem_cell(seg, slot);
             for (var word: u32 = 0u; word < mw; word = word + 1u) {
-                let idx = lane * P.mem_stride + cell + word;
-                let live = rams[idx];
+                let idx = cell + word;
+                let live = ram_read(idx);
                 let pending = nget(base + 1u + word);
                 let mask = nget(nba_mask_base(base) + word);
-                rams[idx] = (live & ~mask) | (pending & mask);
+                let merged = (live & ~mask) | (pending & mask);
+                if (merged != live) {
+                    ram_write(idx, merged);
+                }
             }
             continue;
         }
@@ -934,11 +1012,14 @@ fn commit_nba() {
                 let mw = mem_words(seg);
                 let cell = mem_cell(seg, slot);
                 for (var word: u32 = 0u; word < mw; word = word + 1u) {
-                    let idx = lane * P.mem_stride + cell + word;
-                    let live = rams_xz[idx];
+                    let idx = cell + word;
+                    let live = mram_read(idx);
                     let pending = nxget(base + 1u + word);
                     let mask = nxget(nba_mask_base(base) + word);
-                    rams_xz[idx] = (live & ~mask) | (pending & mask);
+                    let merged = (live & ~mask) | (pending & mask);
+                    if (merged != live) {
+                        mram_write(idx, merged);
+                    }
                 }
                 continue;
             }
@@ -2742,11 +2823,7 @@ fn run_block(bi: u32) -> u32 {
                         let mw = mem_words(r.seg);
                         let base = mem_cell(r.seg, r.slot);
                         for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
-                            let v = select(
-                                0u,
-                                rams[lane * P.mem_stride + base + word],
-                                word < mw,
-                            );
+                            let v = select(0u, ram_read(base + word), word < mw);
                             let x = select(0u, mxget_word(r.seg, r.slot, word), word < mw);
                             wset(f2, word, v);
                             wxset(f2, word, x);
@@ -2772,11 +2849,12 @@ fn run_block(bi: u32) -> u32 {
                             let mw = mem_words(r.seg);
                             let base = mem_cell(r.seg, r.slot);
                             for (var word: u32 = 0u; word < mw; word = word + 1u) {
-                                let idx = lane * P.mem_stride + base + word;
+                                let idx = base + word;
                                 let v = wget(f2, word);
-                                if (rams[idx] != v) {
-                                    rams[idx] = v;
-                                    changed = 1u;
+                                if (ram_read(idx) != v) {
+                                    if (ram_write(idx, v)) {
+                                        changed = 1u;
+                                    }
                                 }
                                 mxset_word(r.seg, r.slot, word, wxget(f2, word));
                             }
@@ -2899,6 +2977,10 @@ fn run_block(bi: u32) -> u32 {
             fault_pc = p;
             return ST_NBA_OVERFLOW;
         }
+        if (ram_over != 0u) {
+            fault_pc = p;
+            return ST_RAM_OVERFLOW;
+        }
         p = np;
     }
     return ST_OK;
@@ -2979,6 +3061,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     round_changed = 0u;
     nba_len = 0u;
     overflow = 0u;
+    ram_over = 0u;
     fault_pc = 0u;
     fail_n = failures[lane * failure_stride()];
 
@@ -3014,6 +3097,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         commit_nba();
+        if (ram_over != 0u) {
+            status = ST_RAM_OVERFLOW;
+            fault = fault_pc;
+            cycles = fault_cycle;
+            break;
+        }
 
         var settled = 0u;
         let img = lane * P.sig_stride;
