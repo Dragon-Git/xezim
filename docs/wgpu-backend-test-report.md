@@ -1887,3 +1887,72 @@ Relative to the start of the per-instruction-cost work (commit `bfdfbdbd4`,
 8192 = 0.61 M, 16384 = 0.53 M), 8192 lanes is now ~+33% and 16384 ~+34%.
 Correctness: GPU vs refcpu 0 value / 0 XZ word diffs at 60 and 1000 cycles;
 298/298 lib tests and 113/113 differential tests pass.
+
+### 2.4.23 WGPU-JIT feasibility probe, bottleneck ablations, and signal-ref resolution fix
+
+This round evaluated a Metal/WGSL JIT (`Program` -> specialized WGSL) and ran
+targeted shader ablations to locate the remaining limiter. Outcome: the JIT is
+not viable on this Metal stack, the interpreter's per-op fixed costs were
+already near the floor of the generic kernel, and one real micro-fix (missing
+signal-reference pre-resolution for the two fused opcodes) was kept.
+
+**JIT compile-time probe (Metal).** `wgpu` translates WGSL to MSL with naga
+(1.27 MB WGSL -> ~230 ms), then Apple's Metal compiler does the expensive
+work. A synthetic specialized kernel with 87 blocks x 147 straight-line
+instructions (12,799 constant-operand sites, 1.27 MB WGSL / 7615 lines MSL)
+took ~49 s in `create_compute_pipeline` on first compile (~4 ms per IR
+instruction). When the same generator calls out to 20 shared helper functions
+(30 statements each, 14k WGSL lines) to model real op handlers, Metal inlines
+them and compilation exceeded 6 minutes and had to be killed. Metal does cache
+compiled libraries across processes by source hash (a second run of the same
+probe returned in ~36 ms), but every distinct design/source still pays the
+cold multi-minute compile, so a per-design JIT cannot be the default path.
+
+**Bottleneck ablations** (Ibex hello, full-init lanes, 8192 lanes, 300 cycles,
+release, Memory placement; shader variants swapped via a temporary file hook):
+
+| variant | effect on wall/readback | conclusion |
+|---|---|---|
+| baseline | ~2.6-3.2 s readback, ~0.81-0.88 M lane-cycles/s total | - |
+| dynamic state summary | 2783 executed IR ops/cycle, 208 block runs | - |
+| X/Z plane disabled (`four()=0`) | ~20% faster (wrong results) | four-state is not dominant |
+| `XEZIM_PRIVATE_REGS=1` | neutral/-3% | register bank in storage is fine |
+| all 105 opcase bodies moved to WGSL functions | +7% slower, compile 1.7 s | Metal inlines them anyway |
+| next-instruction software prefetch | +28% slower | extra selects/branches, register pressure |
+| 8-register scalar window | +26% slower, compile 6.2 s | extra switch/registers cost more than L1 hits |
+| hot-24 / cold-91 two-level dispatch | neutral | switch depth is not the bottleneck |
+| case clauses reordered by dynamic frequency | neutral | Metal reorders/handles layout itself |
+| dirty-word dedup bitmap removed + private dirty_len | neutral | dirty tracking is not the bottleneck |
+| per-insn overflow/guard checks removed | ~0-5% (within noise) | not a large lever |
+| JIT (synthetic) | 4 ms/insn cold compile | not viable |
+
+Subtracting host staging (~0.23 s upload + ~0.29 s readback at 8192 lanes,
+independent of cycles) the peak compute-only rate is ~1.0 M lane-cycles/s at
+8192 lanes; 4096 lanes is ~0.72 M, 12288/16384 lower. With full-init
+identical lanes each warp runs 2783 IR ops per simulated cycle at ~8 warps per
+core residency, so the kernel is dominated by per-op storage round trips and
+the interpreter's fixed dispatch/fetch overhead; shrinking bytes (vec2
+packing, bit-packed signals) or adding warps is bounded by that.
+
+**Kept fix.** `resolve_insn_signal_fields` in `driver.rs` pre-resolves signal
+ids to tagged `(offset, words<<21)` refs, which removes the dependent
+`sig_meta` lookup from `sig_off`/`sig_w` in the hot path. The two fused
+opcodes added in the previous round were missing from the table:
+`ConstStoreJmp` (field 2, store target) and `SigStoreNba` (fields 1 = source
+signal and 2 = NBA target; `sig_off`/`sig_w` accept resolved refs everywhere,
+including NBA hash/commit and `find_nba`). Both are now resolved, removing one
+dependent metadata load per execution of these ops and in the NBA queue path.
+
+**Diagnostics.** `ibex_bench` now prints a `state-size:` line (signal count,
+total bits, tight word count vs allocated word slots, multi-word signals) and
+the throughput line reports the full phase breakdown
+`[init pipeline hit upload dispatch readback total]`, which showed that a
+300-cycle 8192-lane batch spends ~0.5 s in host upload/readback staging
+(independent of cycles).
+
+Results after the fix (300 cycles, full init, warm): 4096 = 0.62 M, 8192 =
+0.81-0.88 M, 16384 = 0.66-0.69 M lane-cycles/s (within noise of 0.78-0.84 M
+at 8192; the change's value is removing a dependent load on two hot fused
+ops). Correctness: GPU vs refcpu final state 0/8197 value words and 0/8197 XZ
+words differ at 60 cycles; `cargo test --release --features gpu --lib --test
+gpu_backend` passes (298 lib + 113 differential tests).

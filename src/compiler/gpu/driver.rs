@@ -575,7 +575,9 @@ fn resolve_insn_signal_fields(program: &Program) -> Vec<u32> {
         (SigRangeWide.code(), &[1]),
         (ConstLoadSig.code(), &[3]),
         (ConstStore.code(), &[2]),
+        (ConstStoreJmp.code(), &[2]),
         (SigStore.code(), &[1, 2]),
+        (SigStoreNba.code(), &[1, 2]),
         (LoadSigBrNz.code(), &[1]),
         (LoadSig2.code(), &[1, 3]),
     ];

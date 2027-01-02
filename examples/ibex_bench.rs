@@ -153,6 +153,19 @@ fn main() {
         program.nba_cap,
         program.four_state
     );
+    {
+        let total_bits: u64 = program.signals.iter().map(|m| m.width as u64).sum();
+        let total_words: u64 = program.signals.iter().map(|m| m.words as u64).sum();
+        let multi_word = program.signals.iter().filter(|m| m.words > 1).count();
+        println!(
+            "state-size: signals={} total_bits={} tight_words={} word_slots={} multi_word={}",
+            program.signals.len(),
+            total_bits,
+            (total_bits + 31) / 32,
+            total_words,
+            multi_word
+        );
+    }
     if let Ok(ai) = driver::adapter_info() {
         println!("adapter: {:?}", ai);
     }
@@ -442,13 +455,17 @@ fn main() {
             0
         };
         println!(
-            "gpu throughput lanes={lanes} cycles={tp_cycles}: wall={:.3} s -> {:.2} M lane-cycles/s (status lane0={}, bad_lanes={bad_lanes}, used_ram_pages={max_used_pages}) [upload {:.3} dispatch {:.3} readback {:.3}]",
+            "gpu throughput lanes={lanes} cycles={tp_cycles}: wall={:.3} s -> {:.2} M lane-cycles/s (status lane0={}, bad_lanes={bad_lanes}, used_ram_pages={max_used_pages}) [init {:.3} pipeline {:.3} hit={} upload {:.3} dispatch {:.3} readback {:.3} total {:.3}]",
             dt.as_secs_f64(),
             lane_cycles / dt.as_secs_f64() / 1e6,
             batch.lanes[0].status,
+            tm.init.as_secs_f64(),
+            tm.pipeline.as_secs_f64(),
+            tm.pipeline_hit,
             tm.upload.as_secs_f64(),
             tm.dispatch.as_secs_f64(),
             tm.readback.as_secs_f64(),
+            tm.total.as_secs_f64(),
         );
     }
 
