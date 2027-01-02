@@ -120,11 +120,22 @@ struct MemPrivateLayout {
     /// source so two-state pipelines eliminate every unknown-mask branch and
     /// plane access, without a per-instruction runtime uniform load.
     four_state: u32,
+    /// Compile-time settle/scheduling specializations.
+    prune_on: u32,
+    event_mode: u32,
+    reg_words: u32,
 }
 
 /// Conservative per-thread private budget (20 KiB of u32 words), leaving
 /// headroom for Metal's ~32 KiB compute stack and local temporaries.
 const MEM_PRIVATE_STACK_BUDGET_WORDS: u32 = 5120;
+
+fn prune_enabled(program: &Program) -> bool {
+    !program.layer_blocks.is_empty()
+        && !program.settle_order.is_empty()
+        && std::env::var_os("XEZIM_NO_PRUNE").is_none()
+        && std::env::var_os("XEZIM_NO_TOPO").is_none()
+}
 
 fn mem_private_layout(program: &Program) -> MemPrivateLayout {
     let oldw_words = program.reg_words.max(1);
@@ -152,6 +163,9 @@ fn mem_private_layout(program: &Program) -> MemPrivateLayout {
         private_regs_words,
         private_regs,
         four_state: u32::from(program.four_state),
+        prune_on: u32::from(prune_enabled(program)),
+        event_mode: u32::from(program.event_mode()),
+        reg_words: program.reg_words,
     }
 }
 
@@ -928,6 +942,9 @@ pub fn run_batch_with_commands_and_workgroup(
             private_regs_words: 1,
             private_regs: 0,
             four_state: u32::from(program.four_state),
+            prune_on: u32::from(prune_enabled(program)),
+            event_mode: u32::from(event_mode),
+            reg_words: program.reg_words,
         }
     };
     let workgroup_marker = format!("@workgroup_size({workgroup})");
@@ -948,7 +965,11 @@ pub fn run_batch_with_commands_and_workgroup(
             placement.label()
         )));
     }
-    wgsl_source = wgsl_source.replace("@XEZIM_FOUR_STATE@", &layout.four_state.to_string());
+    wgsl_source = wgsl_source
+        .replace("@XEZIM_FOUR_STATE@", &layout.four_state.to_string())
+        .replace("@XEZIM_PRUNE_ON@", &layout.prune_on.to_string())
+        .replace("@XEZIM_EVENT_MODE@", &layout.event_mode.to_string())
+        .replace("@XEZIM_REG_WORDS@", &layout.reg_words.to_string());
     if placement == Placement::Memory {
         if !wgsl_source.contains("@XEZIM_OLDW_WORDS@")
             || !wgsl_source.contains("@XEZIM_PRIVATE_REGS@")
@@ -959,7 +980,8 @@ pub fn run_batch_with_commands_and_workgroup(
         }
         wgsl_source = wgsl_source
             .replace("@XEZIM_OLDW_WORDS@", &layout.oldw_words.to_string())
-            .replace("@XEZIM_PRIVATE_REGS@", &layout.private_regs_words.to_string());
+            .replace("@XEZIM_PRIVATE_REGS@", &layout.private_regs_words.to_string())
+            .replace("@XEZIM_PRIVATE_REGS_ON@", &layout.private_regs.to_string());
     }
     let pipeline_start = Instant::now();
     // The cached objects live on the `'static` device Gpu; an `Arc` clone
@@ -969,13 +991,26 @@ pub fn run_batch_with_commands_and_workgroup(
         match cache.slot(placement, workgroup, layout) {
             Some(cached) => (cached.clone(), true),
             slot @ None => {
-            let module = g.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(match placement {
-                    Placement::Private => "xezim-gpu-interp-private",
-                    Placement::Memory => "xezim-gpu-interp-memory",
-                }),
-                source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
-            });
+            // The kernels carry their own index guards: every per-lane and
+            // pool access is derived from validated block/instruction
+            // metadata, and the one intentionally out-of-range pool read
+            // (the stable `select` arms in the legacy settle lane) has been
+            // rewritten as a conditional. Disable naga's per-access bounds
+            // checks, loop-bounding counters and integer division guards:
+            // they cost several instructions on every memory access and loop
+            // iteration in the hot interpreter.
+            let module = unsafe {
+                g.device.create_shader_module_trusted(
+                    wgpu::ShaderModuleDescriptor {
+                        label: Some(match placement {
+                            Placement::Private => "xezim-gpu-interp-private",
+                            Placement::Memory => "xezim-gpu-interp-memory",
+                        }),
+                        source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
+                    },
+                    wgpu::ShaderRuntimeChecks::unchecked(),
+                )
+            };
 
             let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -1690,12 +1725,7 @@ pub fn run_batch_with_commands_and_workgroup(
             } else {
                 program.settle_order.len() as u32
             },
-            n_prune: u32::from(
-                !program.layer_blocks.is_empty()
-                    && !program.settle_order.is_empty()
-                    && std::env::var_os("XEZIM_NO_PRUNE").is_none()
-                    && std::env::var_os("XEZIM_NO_TOPO").is_none(),
-            ),
+            n_prune: u32::from(prune_enabled(program)),
             max_comb_layer: program.max_comb_layer,
             dirty_words: dirty_words_u32,
             dirty_stride,

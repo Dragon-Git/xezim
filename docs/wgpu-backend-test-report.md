@@ -1689,3 +1689,72 @@ once that is closed, real Ibex throughput (`~0.1-0.2 M lane-cycles/s`) is
 (block code generation / cycle-layer false-SCC elimination).
 
 Library unit tests: 295/295 pass.
+
+### 2.4.20 False-SCC elimination, SCC-condensation layering, single-round settle
+
+Real-load (Ibex hello) follow-up focused on false SCCs and multi-round
+convergence:
+
+- **Ordered must-write analysis (`layer.rs`).** Each comb block's signal
+  reads/writes are analysed per instruction over the block's instruction CFG:
+  a forward must-write dataflow tracks the bit ranges the block has written on
+  every path from entry. A read covered by an earlier definite write (the
+  "compute a temporary, then read it" pattern inside one always block) is
+  internal and excluded from the block's read set. False self-loops vanished
+  (decoder/ALU/controller temporaries); remaining cycles are three SCCs:
+  one ALU self-loop (`shift_result_rev`, induced by a statically-true loop
+  guard), the four-block multdiv `accum -> mac_res_* -> mac_res` loop, and an
+  87-block controller/ID/EX/LSU/bus combinational loop. Cycle members:
+  100 -> 92, cycle static insns 5904 -> 1900.
+- **SCC-condensation layering.** Every SCC is one unit in the condensation
+  DAG; longest-path layering places each cyclic component at its true
+  topological layer instead of all at one top layer. Writer order for
+  overlapping writes is encoded as dependency edges (smaller block id first)
+  instead of layer alignment. `cycle_member_bits` still marks the members.
+- **Single-round wavefront settle (kernels + refcpu).** Layers sweep in DAG
+  order; a layer holding cyclic members iterates to a fixed point; the outer
+  sweep repeats only if a late event wakes an already-passed layer. Ibex now
+  converges in exactly 1 round on 300/300 cycles (was mean 3.62, max 5).
+- **Delta cyclic iteration.** Each cyclic pass wakes only readers of words
+  whose net value changed in that pass (snapshot delta), instead of rerunning
+  the whole cumulative active list; the dirty list cursor is consumed after
+  the layer so same-layer readers are not re-delivered as late wakeups.
+  Cyclic block runs/cycle 115.5 -> 31.5 (layer 13: 99 -> 23).
+- **Hot path and kernel cleanups.** `snap_touch` records settle snapshots only
+  inside cyclic passes (`wf_snap`); removed instruction prefetch (lower
+  register pressure / fewer instruction-fetch loads); specialized the kernels
+  for prune/event-mode/reg-words/private-regs; replaced intentional OOB
+  `select` reads with conditionals and compiled the kernels with wgpu
+  `ShaderRuntimeChecks::unchecked()` (no naga-injected bounds checks, loop
+  bounding or integer-division guards).
+- **Correctness fixes found on the way.** `ConstStoreNba` in both kernels
+  queued only the value NBA and not its X/Z mask twin (caused an X-plane
+  divergence in `ram_1p.rvalid_o`); added the missing
+  `push_nba_xz_narrow`. Clock-network detection now uses instruction-level
+  writes and an explicit `Program::auto_clock` flag instead of clearing
+  block edge/event fields, so single external clock networks run one clock
+  period per device cycle while multi-clock/reset field encodings stay intact.
+
+Measured on real Ibex hello (release, Memory placement, 4-state):
+
+| metric | before this round | after |
+|---|---|---|
+| settle rounds/cycle (mean) | 3.62 | **1.00** |
+| dynamic IR insns/cycle | 23 541 | **3 070-3 180** |
+| active comb block runs/cycle | 1 172 | **180-186** |
+| cyclic layer block runs/cycle | 634.7 | **31.5-38.9** |
+| single-lane GPU | 22 ms/cycle | **4.52 ms/cycle** |
+| throughput 4096 lanes | ~0.14 M lane-cycles/s | **0.45-0.50 M** |
+| throughput 8192 lanes | ~0.14 M | **0.55-0.58 M** |
+| throughput 16384 lanes | — | **0.53 M** |
+
+GPU and refcpu agree with 0 value / 0 XZ word differences at 60 and 1000
+cycles; 298/298 lib tests and 113/113 differential tests pass.
+
+**Remaining gap to 2 M lane-cycles/s.** The real workload now executes
+~3.1k IR insns/cycle; reaching 2 M requires ~6.2 G IR insns/s, about 3.6x
+the measured ~1.7 G/s kernel rate. Effective residency is ~5-6 warps/core
+(8192 lanes take ~2.9x single-lane time), and each single-lane cycle is
+memory-latency bound across the per-lane storage planes. Closing the gap
+needs a structural kernel change (occupancy-friendly state caching or
+design-specialized generated kernels), not further scheduling tweaks.

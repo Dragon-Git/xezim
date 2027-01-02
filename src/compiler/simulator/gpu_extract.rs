@@ -1323,41 +1323,69 @@ impl Simulator {
         // side). Clear edge/reset events so the kernel evaluates all clocked
         // blocks every cycle; otherwise an event-mode program waits forever
         // for an edge on a signal the device never toggles.
+        let mut auto_clock = false;
         {
+            fn block_writes_sig(p: &Pending, sig: u32) -> bool {
+                p.insns.iter().any(|i| {
+                    let f = i.f;
+                    match Op::from_code(i.op) {
+                        Some(Op::Store)
+                        | Some(Op::RangeStore)
+                        | Some(Op::WStore)
+                        | Some(Op::WRangeStore)
+                        | Some(Op::RangeFillW)
+                        | Some(Op::RangeStoreW)
+                        | Some(Op::BitStoreDyn)
+                        | Some(Op::RangeStoreDyn)
+                        | Some(Op::StoreNba)
+                        | Some(Op::ConstStoreNba)
+                        | Some(Op::RangeStoreNba)
+                        | Some(Op::WStoreNba)
+                        | Some(Op::WRangeStoreNba)
+                        | Some(Op::RangeStoreNbaDyn)
+                        | Some(Op::RangeFillNbaW)
+                        | Some(Op::RangeStoreNbaW) => f[0] == sig,
+                        Some(Op::ConstStore) | Some(Op::SigStore) => f[2] == sig,
+                        _ => false,
+                    }
+                })
+            }
             let clocked: Vec<&Pending> = pending
                 .iter()
                 .filter(|p| p.kind == BlockKind::Clocked)
                 .collect();
             if !clocked.is_empty() {
-                let clock_sigs: Vec<u32> = clocked.iter().map(|p| p.clock_sig).collect();
-                // External/combinational clock domains: at least one clock is
-                // an undriven testbench input, and no clock signal is produced
-                // by a sequential block (an internally divided clock). Such
-                // clocks toggle once per clock period on the CPU side (through
-                // any combinational gating/alias network), so one device cycle
-                // models one clock period and every clocked block runs each
-                // cycle instead of waiting for an edge the device never drives.
-                let has_external = clock_sigs.iter().any(|&s| {
-                    s != u32::MAX && !pending.iter().any(|p| p.writes.contains(&s))
-                });
-                let no_sequential_clock = clock_sigs
-                    .iter()
-                    .all(|&s| {
-                        s != u32::MAX
-                            && !pending
-                                .iter()
-                                .any(|p| p.kind == BlockKind::Clocked && p.writes.contains(&s))
-                    });
-                if has_external && no_sequential_clock {
-                    for p in pending.iter_mut() {
-                        if p.kind == BlockKind::Clocked {
-                            p.edge = 0;
-                            p.event = 0;
-                        }
+                let mut clock_sigs: Vec<u32> = Vec::new();
+                for p in &clocked {
+                    if !clock_sigs.contains(&p.clock_sig) {
+                        clock_sigs.push(p.clock_sig);
                     }
+                }
+                let all_valid = clock_sigs.iter().all(|&s| s != u32::MAX);
+                // No clock may be produced by a sequential block (a divided
+                // clock is a real second domain the device must schedule).
+                let no_sequential_clock = all_valid
+                    && clock_sigs.iter().all(|&s| {
+                        !pending
+                            .iter()
+                            .any(|p| p.kind == BlockKind::Clocked && block_writes_sig(p, s))
+                    });
+                // Combinational clock gating/alias network: when a comb block
+                // drives a clock signal, the other undriven clock roots are
+                // aliases/inputs of that same external clock network.
+                let comb_writes_clock = clock_sigs.iter().any(|&s| {
+                    pending
+                        .iter()
+                        .any(|p| p.kind != BlockKind::Clocked && block_writes_sig(p, s))
+                });
+                let has_external = clock_sigs
+                    .iter()
+                    .any(|&s| !pending.iter().any(|p| block_writes_sig(p, s)));
+                let single_clock = clock_sigs.len() == 1 && has_external;
+                if no_sequential_clock && (single_clock || (comb_writes_clock && has_external)) {
+                    auto_clock = true;
                     notes.push(
-                        "external combinational clock domain(s): one device cycle per clock period"
-                            .into(),
+                        "single external clock network: one device cycle per clock period".into(),
                     );
                 }
             }
@@ -1500,6 +1528,7 @@ impl Simulator {
             block_layer: Vec::new(),
             word_readers_offs: Vec::new(),
             word_readers: Vec::new(),
+            auto_clock,
         };
         // A wide-signal NBA-only block has no wide register op, so the lowerer
         // leaves `reg_words` at 0; its NBA snapshot still needs one slot per
@@ -1539,7 +1568,91 @@ impl Simulator {
         program.block_layer = layering.block_layer;
         program.word_readers_offs = layering.word_readers_offs;
         program.word_readers = layering.word_readers;
-        if layering.has_cycle {
+        if std::env::var_os("XEZIM_LAYER_DIAG").is_some() && layering.has_cycle {
+            let labels: Vec<String> = pending.iter().map(|p| p.label.clone()).collect();
+            let mut sizes: std::collections::BTreeMap<usize, usize> =
+                std::collections::BTreeMap::new();
+            for comp in &layering.cycle_sccs {
+                *sizes.entry(comp.len()).or_insert(0) += 1;
+            }
+            eprintln!(
+                "[layer-diag] sccs={} sizes={:?}",
+                layering.cycle_sccs.len(),
+                sizes
+            );
+            for comp in &layering.cycle_sccs {
+                let labels_v: Vec<String> = comp
+                    .iter()
+                    .map(|b| labels.get(*b as usize).cloned().unwrap_or_default())
+                    .collect();
+                let mut r = crate::compiler::gpu::layer::RangeSet::new();
+                let mut w = crate::compiler::gpu::layer::RangeSet::new();
+                for &b in comp {
+                    crate::compiler::gpu::layer::block_reads_writes(&program, b as usize, &mut r, &mut w);
+                }
+                let shared: Vec<String> = w
+                    .keys()
+                    .filter(|s| r.contains_key(s))
+                    .filter_map(|s| names.get(*s as usize).cloned())
+                    .collect();
+                eprintln!(
+                    "[layer-diag] comp n={} blocks={:?} labels={:?} W∩R={:?}",
+                    comp.len(),
+                    comp,
+                    labels_v,
+                    shared.iter().take(8).collect::<Vec<_>>()
+                );
+            }
+        }
+        if std::env::var_os("XEZIM_SCC_EDGES").is_some() && layering.has_cycle {
+            let labels: Vec<String> = pending.iter().map(|p| p.label.clone()).collect();
+            for comp in &layering.cycle_sccs {
+                if comp.len() < 8 {
+                    continue;
+                }
+                eprintln!("[scc-edges] comp n={} blocks={:?}", comp.len(), comp);
+                let mut reads = Vec::new();
+                let mut writes = Vec::new();
+                for &b in comp {
+                    let mut r = crate::compiler::gpu::layer::RangeSet::new();
+                    let mut w = crate::compiler::gpu::layer::RangeSet::new();
+                    crate::compiler::gpu::layer::block_reads_writes(&program, b as usize, &mut r, &mut w);
+                    reads.push(r);
+                    writes.push(w);
+                }
+                let mut shown = 0usize;
+                for wa in 0..comp.len() {
+                    for rb in 0..comp.len() {
+                        if wa == rb { continue; }
+                        let mut sigs: Vec<u32> = Vec::new();
+                        for (sig, wr) in writes[wa].iter() {
+                            if let Some(rr) = reads[rb].get(sig) {
+                                let ov = wr.iter().any(|&(alo, ahi)| {
+                                    rr.iter().any(|&(blo, bhi)| alo <= bhi && blo <= ahi)
+                                });
+                                if ov { sigs.push(*sig); }
+                            }
+                        }
+                        if !sigs.is_empty() && shown < 260 {
+                            let sn: Vec<String> = sigs
+                                .iter()
+                                .take(4)
+                                .filter_map(|s| names.get(*s as usize).cloned())
+                                .collect();
+                            eprintln!(
+                                "[scc-edge] {} -> {} : {} ({} sigs)",
+                                comp[wa], comp[rb],
+                                sn.join(", "),
+                                sigs.len()
+                            );
+                            shown += 1;
+                        }
+                    }
+                }
+                let _ = &labels;
+            }
+        }
+        if layering.has_cycle && std::env::var_os("XEZIM_LAYER_DIAG").is_some() {
             // Report each cycle block's actual read/write signal names so the
             // cycle can be traced back to RTL.
             fn sig_names(names: &[String], ids: impl Iterator<Item = u32>) -> Vec<String> {

@@ -22,12 +22,15 @@
 //! * **NBA writes are not plane writes.** Non-blocking stores only queue;
 //!   `commit_nba` lands after the settle loop, so they create no comb-to-comb
 //!   dependency and are excluded from the write sets.
-//! * **Cycle fallback.** A read-write self-loop or a signal-level
-//!   pseudo-cycle (two blocks whose disjoint bit ranges alias one signal)
-//!   makes one-pass convergence impossible. The whole design then falls back
-//!   to the legacy block-id order (`settle_order` stays block-sorted) and
-//!   [`Layering::has_cycle`] reports the condition; the iterative settle is
-//!   bit-identical to the pre-layering behavior.
+//! * **Cyclic components.** SCCs of the dependency graph (read-write
+//!   self-loops or multi-block comb loops) are kept as units: every member
+//!   shares one layer, and the runtime iterates that layer's active list to a
+//!   local fixed point before moving on. The condensation graph is a DAG, so
+//!   every design still gets a full topological layering.
+//! * **Ordered reads.** A read of a bit range the block has already written
+//!   on every path from entry (the "compute into a temporary, then read it"
+//!   pattern) observes the block's own fresh value and is excluded from the
+//!   read set, so such accesses never form false read-write self-loops.
 //! * **Packed RAM.** Comb blocks never write packed RAM (admission refuses),
 //!   so mem-plane reads are settle-constant and element descriptors tagged
 //!   `ELEM_PACKED_FLAG` are ignored.
@@ -40,7 +43,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::ir::{BlockKind, ELEM_PACKED_FLAG, Op, Program};
+use super::ir::{Block, BlockKind, ELEM_PACKED_FLAG, Insn, Op, Program};
 
 /// Layering result for one program.
 pub struct Layering {
@@ -83,6 +86,9 @@ pub struct Layering {
     /// dirty-word / active-block-list wavefront scheduler.
     pub word_readers_offs: Vec<u32>,
     pub word_readers: Vec<u32>,
+    /// Cyclic SCC components (multi-block SCCs plus read-write self-loop
+    /// singletons), each sorted by block id. Diagnostics / scheduling.
+    pub cycle_sccs: Vec<Vec<u32>>,
 }
 
 /// Signal-id range an element descriptor addresses, or `None` for packed RAM
@@ -143,12 +149,320 @@ fn ranges_overlap(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
     false
 }
 
+/// Ranges of set bits in a 32-bit write mask (sorted, disjoint).
+fn mask_ranges(mask: u32) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut i = 0u32;
+    while i < 32 {
+        if mask & (1u32 << i) != 0 {
+            let lo = i;
+            while i + 1 < 32 && mask & (1u32 << (i + 1)) != 0 {
+                i += 1;
+            }
+            out.push((lo, i));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Per-instruction signal-plane accesses: `(reads, writes, dynamic_read)`.
+/// Entries are `(signal id, lo bit, hi bit)` inclusive. A read of a bit range
+/// this block already wrote earlier on every path is *internal* (it observes
+/// the block's own fresh value); [`block_reads_writes`] filters those out.
+fn insn_access(
+    program: &Program,
+    insn: &Insn,
+) -> (Vec<(u32, u32, u32)>, Vec<(u32, u32, u32)>, bool) {
+    let f = insn.f;
+    let width = |sig: u32| program.signals[sig as usize].width;
+    let mut reads: Vec<(u32, u32, u32)> = Vec::new();
+    let mut writes: Vec<(u32, u32, u32)> = Vec::new();
+    let mut dynamic_read = false;
+    match Op::from_code(insn.op) {
+        Some(Op::LoadSig) | Some(Op::WLoadSig) | Some(Op::LoadSigBrNz) => {
+            reads.push((f[1], 0, width(f[1]).saturating_sub(1)));
+        }
+        Some(Op::LoadSig2) => {
+            reads.push((f[1], 0, width(f[1]).saturating_sub(1)));
+            reads.push((f[3], 0, width(f[3]).saturating_sub(1)));
+        }
+        Some(Op::ConstLoadSig) => {
+            reads.push((f[3], 0, width(f[3]).saturating_sub(1)));
+        }
+        Some(Op::SigStore) => {
+            reads.push((f[1], 0, width(f[1]).saturating_sub(1)));
+            for (lo, hi) in mask_ranges(f[3]) {
+                writes.push((f[2], lo, hi));
+            }
+        }
+        Some(Op::SigBit) | Some(Op::SigBitWide) => reads.push((f[1], f[2], f[2])),
+        Some(Op::SigRange) | Some(Op::SigRangeWide) => {
+            let bits = f[3].count_ones();
+            reads.push((f[1], f[2], f[2].saturating_add(bits.saturating_sub(1))));
+        }
+        Some(Op::WSigRange) => {
+            reads.push((f[1], f[2], f[2].saturating_add(f[3].saturating_sub(1))));
+        }
+        Some(Op::BrSigFalse) => {
+            if f[1] == u32::MAX {
+                reads.push((f[0], 0, width(f[0]).saturating_sub(1)));
+            } else {
+                reads.push((f[0], f[1], f[1]));
+            }
+        }
+        Some(Op::SigRangeDyn) => {
+            reads.push((f[1], 0, width(f[1]).saturating_sub(1)));
+        }
+        Some(Op::ElemLoad) | Some(Op::WElemLoad) => match elem_signal_range(program, f[0]) {
+            Some((first, last)) => {
+                for s in first..=last {
+                    reads.push((s, 0, width(s).saturating_sub(1)));
+                }
+            }
+            None => dynamic_read = true,
+        },
+        Some(Op::NbaFromElem) | Some(Op::WNbaFromElem) => {
+            reads.push((f[2], 0, width(f[2]).saturating_sub(1)));
+            match elem_signal_range(program, f[0]) {
+                Some((first, last)) => {
+                    for s in first..=last {
+                        reads.push((s, 0, width(s).saturating_sub(1)));
+                    }
+                }
+                None => dynamic_read = true,
+            }
+        }
+        Some(Op::ElemStoreNbaFromSig) => {
+            reads.push((f[2], 0, width(f[2]).saturating_sub(1)));
+        }
+        Some(Op::Store) => {
+            for (lo, hi) in mask_ranges(f[2]) {
+                writes.push((f[0], lo, hi));
+            }
+        }
+        Some(Op::ConstStore) => {
+            for (lo, hi) in mask_ranges(f[3]) {
+                writes.push((f[2], lo, hi));
+            }
+        }
+        Some(Op::RangeStore) => writes.push((f[0], f[2], f[1])),
+        Some(Op::WStore) => writes.push((f[0], 0, width(f[0]).saturating_sub(1))),
+        Some(Op::WRangeStore) => {
+            writes.push((f[0], f[1], f[1].saturating_add(f[3].saturating_sub(1))));
+        }
+        Some(Op::RangeFillW) | Some(Op::RangeStoreW) => writes.push((f[0], f[2], f[1])),
+        Some(Op::BitStoreDyn) | Some(Op::RangeStoreDyn) => {
+            writes.push((f[0], 0, width(f[0]).saturating_sub(1)));
+        }
+        Some(Op::ElemStore) | Some(Op::WElemStore) => {
+            if let Some((first, last)) = elem_signal_range(program, f[0]) {
+                for s in first..=last {
+                    writes.push((s, 0, width(s).saturating_sub(1)));
+                }
+            }
+        }
+        // NBA-only stores, register arithmetic, control flow, constants:
+        // no signal-plane access. Listed explicitly so a future opcode
+        // touching the plane cannot slip through unclassified.
+        Some(Op::Halt)
+        | Some(Op::Const)
+        | Some(Op::Bit)
+        | Some(Op::Range)
+        | Some(Op::Xor)
+        | Some(Op::And)
+        | Some(Op::Or)
+        | Some(Op::Not)
+        | Some(Op::XorC)
+        | Some(Op::EqC)
+        | Some(Op::Add)
+        | Some(Op::Sub)
+        | Some(Op::Mul)
+        | Some(Op::Mod)
+        | Some(Op::Div)
+        | Some(Op::Negate)
+        | Some(Op::Mask)
+        | Some(Op::Shl)
+        | Some(Op::Shr)
+        | Some(Op::AShr)
+        | Some(Op::Eq)
+        | Some(Op::Neq)
+        | Some(Op::Lt)
+        | Some(Op::Leq)
+        | Some(Op::Gt)
+        | Some(Op::Geq)
+        | Some(Op::CmpS)
+        | Some(Op::Sel)
+        | Some(Op::LogNot)
+        | Some(Op::LogAnd)
+        | Some(Op::LogOr)
+        | Some(Op::RedOr)
+        | Some(Op::RedAnd)
+        | Some(Op::RedXor)
+        | Some(Op::Concat2)
+        | Some(Op::StoreNba)
+        | Some(Op::ConstStoreNba)
+        | Some(Op::RangeStoreNba)
+        | Some(Op::BrFalse)
+        | Some(Op::BrNz)
+        | Some(Op::Jmp)
+        | Some(Op::Nop)
+        | Some(Op::WConst)
+        | Some(Op::WXor)
+        | Some(Op::WAnd)
+        | Some(Op::WOr)
+        | Some(Op::WNot)
+        | Some(Op::WSel)
+        | Some(Op::WConcatPart)
+        | Some(Op::WMask)
+        | Some(Op::WRepl)
+        | Some(Op::WStoreNba)
+        | Some(Op::WRangeStoreNba)
+        | Some(Op::WRedOr)
+        | Some(Op::WRedAnd)
+        | Some(Op::WRangeFromW)
+        | Some(Op::WBitFromW)
+        | Some(Op::WFromN)
+        | Some(Op::NFromW)
+        | Some(Op::WCopy)
+        | Some(Op::CaseJmp)
+        | Some(Op::CaseMaskJmp)
+        | Some(Op::BitDyn)
+        | Some(Op::RangeSelW)
+        | Some(Op::RangeStoreNbaDyn)
+        | Some(Op::ElemStoreNba)
+        | Some(Op::WRange)
+        | Some(Op::WAShr)
+        | Some(Op::RangeFillNbaW)
+        | Some(Op::RangeStoreNbaW)
+        | Some(Op::DivS)
+        | Some(Op::WElemStoreNba)
+        | Some(Op::WAdd64)
+        | Some(Op::WSub64)
+        | Some(Op::WCmp64)
+        | Some(Op::WNeg64)
+        | Some(Op::WRedXor)
+        | Some(Op::SExt)
+        | Some(Op::WMul64)
+        | Some(Op::Finish)
+        | Some(Op::WShl)
+        | Some(Op::WShr)
+        | Some(Op::Concat3)
+        | Some(Op::Const2) => {}
+        other => panic!(
+            "settle layering: opcode {other:?} (f={f:?}) is not classified \
+             in the signal-plane read/write table (insn {})",
+            insn.op
+        ),
+    }
+    (reads, writes, dynamic_read)
+}
+
+/// Control-flow successors of one instruction as block-local PCs (out of
+/// range = block exit). Covers every opcode with a PC field.
+fn succ_pcs(program: &Program, b: &Block, pc: usize) -> Vec<usize> {
+    let len = b.len as usize;
+    let insn = &program.insns[b.start as usize + pc];
+    let next = (pc + 1) as u32;
+    let raw: Vec<u32> = match Op::from_code(insn.op) {
+        Some(Op::Halt) | Some(Op::Finish) => Vec::new(),
+        Some(Op::Jmp) => vec![insn.f[0]],
+        Some(Op::BrFalse) | Some(Op::BrNz) => vec![insn.f[1], next],
+        Some(Op::BrSigFalse) | Some(Op::LoadSigBrNz) => vec![insn.f[2], next],
+        Some(Op::CaseJmp) => {
+            let off = insn.f[1] as usize;
+            let n = insn.f[2] as usize;
+            let mut v = Vec::with_capacity(n + 1);
+            if let Some(sl) = program.jump_words.get(off..off.saturating_add(n)) {
+                v.extend_from_slice(sl);
+            }
+            v.push(insn.f[3]);
+            v
+        }
+        Some(Op::CaseMaskJmp) => {
+            let off = insn.f[4] as usize;
+            let n = insn.f[3] as usize + 1;
+            program
+                .jump_words
+                .get(off..off.saturating_add(n))
+                .map(<[u32]>::to_vec)
+                .unwrap_or_default()
+        }
+        _ => vec![next],
+    };
+    raw.into_iter()
+        .filter(|&t| (t as usize) < len)
+        .map(|t| t as usize)
+        .collect()
+}
+
+/// Intersection of two "definitely written" states (bit ranges per signal).
+fn state_intersect(a: &RangeSet, b: &RangeSet) -> RangeSet {
+    let mut out = RangeSet::new();
+    for (s, ar) in a.iter() {
+        let Some(br) = b.get(s) else { continue };
+        let (mut i, mut j) = (0usize, 0usize);
+        let mut v: Vec<(u32, u32)> = Vec::new();
+        while i < ar.len() && j < br.len() {
+            let (alo, ahi) = ar[i];
+            let (blo, bhi) = br[j];
+            let lo = alo.max(blo);
+            let hi = ahi.min(bhi);
+            if lo <= hi {
+                v.push((lo, hi));
+            }
+            if ahi < bhi {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        if !v.is_empty() {
+            out.insert(*s, v);
+        }
+    }
+    out
+}
+
+/// Inclusive range `[lo, hi]` minus a sorted-disjoint covered list.
+fn state_uncovered(lo: u32, hi: u32, covered: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut cur = lo;
+    let mut done = false;
+    for &(clo, chi) in covered {
+        if chi < cur {
+            continue;
+        }
+        if clo > hi {
+            break;
+        }
+        if clo > cur {
+            out.push((cur, clo - 1));
+        }
+        if chi >= hi {
+            done = true;
+            break;
+        }
+        if chi >= cur {
+            cur = chi + 1;
+        }
+    }
+    if !done && cur <= hi {
+        out.push((cur, hi));
+    }
+    out
+}
+
 /// Extract one block's signal-plane read/write **bit ranges** from its op
-/// stream. Returns `(reads, writes, dynamic_read)`: ops with a runtime index
-/// (`SigRangeDyn`, `ElemLoad`, …) contribute no static read ranges — their
-/// dynamic target is a clocked-written array whose plane value cannot change
-/// during settle, so the block is instead flagged to run unconditionally in
-/// its topological layer.
+/// stream. Returns `(external reads, writes, dynamic_read)`.
+///
+/// Reads that observe a value the block itself has already written on every
+/// path reaching them (the common "compute into a temporary, then read the
+/// temporary" pattern inside one always block) are *internal*: they only
+/// depend on the block's own fresh write, not on the pre-block plane, so they
+/// are excluded from the read set. This is what keeps such blocks out of
+/// false read-write self-loop SCCs. Order and control flow are tracked with a
+/// forward must-write dataflow over the block's instruction CFG.
 pub(crate) fn block_reads_writes(
     program: &Program,
     bi: usize,
@@ -156,236 +470,82 @@ pub(crate) fn block_reads_writes(
     writes: &mut RangeSet,
 ) -> bool {
     let b = &program.blocks[bi];
-    let body = &program.insns[b.start as usize..(b.start + b.len) as usize];
-    let width = |sig: u32| program.signals[sig as usize].width;
+    let len = b.len as usize;
+    let start = b.start as usize;
+    if len == 0 {
+        return false;
+    }
+    let mut ops: Vec<(Vec<(u32, u32, u32)>, Vec<(u32, u32, u32)>, bool)> =
+        Vec::with_capacity(len);
     let mut dynamic_read = false;
-    for insn in body {
-        let f = insn.f;
-        match Op::from_code(insn.op) {
-            // ---- signal-plane reads ------------------------------------
-            Some(Op::LoadSig)
-            | Some(Op::WLoadSig)
-            | Some(Op::LoadSigBrNz) => {
-                let sw = width(f[1]);
-                push_range(reads, f[1], 0, sw.saturating_sub(1));
-            }
-            Some(Op::LoadSig2) => {
-                let sw1 = width(f[1]);
-                push_range(reads, f[1], 0, sw1.saturating_sub(1));
-                let sw2 = width(f[3]);
-                push_range(reads, f[3], 0, sw2.saturating_sub(1));
-            }
-            Some(Op::ConstLoadSig) => {
-                let sw = width(f[3]);
-                push_range(reads, f[3], 0, sw.saturating_sub(1));
-            }
-            Some(Op::SigStore) => {
-                let sw = width(f[1]);
-                push_range(reads, f[1], 0, sw.saturating_sub(1));
-                push_range(writes, f[2], 0, f[3].count_ones().saturating_sub(1));
-            }
-            Some(Op::SigBit) | Some(Op::SigBitWide) => {
-                push_range(reads, f[1], f[2], f[2]);
-            }
-            Some(Op::SigRange) | Some(Op::SigRangeWide) => {
-                let bits = f[3].count_ones();
-                push_range(reads, f[1], f[2], f[2].saturating_add(bits.saturating_sub(1)));
-            }
-            Some(Op::WSigRange) => {
-                push_range(reads, f[1], f[2], f[2].saturating_add(f[3].saturating_sub(1)));
-            }
-            Some(Op::BrSigFalse) => {
-                if f[1] == u32::MAX {
-                    let sw = width(f[0]);
-                    push_range(reads, f[0], 0, sw.saturating_sub(1));
-                } else {
-                    push_range(reads, f[0], f[1], f[1]);
+    for i in 0..len {
+        let insn = &program.insns[start + i];
+        let (r, w, dr) = insn_access(program, insn);
+        for &(sig, lo, hi) in &w {
+            push_range(writes, sig, lo, hi);
+        }
+        dynamic_read |= dr;
+        ops.push((r, w, dr));
+    }
+    // Forward must-write dataflow: `in_states[pc]` holds the bit ranges this
+    // block definitely wrote on every path from entry to pc. `None` = not yet
+    // reached (top); joins intersect, writes union.
+    let mut in_states: Vec<Option<RangeSet>> = vec![None; len];
+    in_states[0] = Some(RangeSet::new());
+    let mut work: Vec<usize> = vec![0];
+    while let Some(pc) = work.pop() {
+        let Some(cur) = in_states[pc].clone() else {
+            continue;
+        };
+        let mut out = cur;
+        for &(sig, lo, hi) in &ops[pc].1 {
+            push_range(&mut out, sig, lo, hi);
+        }
+        for s in succ_pcs(program, b, pc) {
+            match &mut in_states[s] {
+                None => {
+                    in_states[s] = Some(out.clone());
+                    work.push(s);
                 }
-            }
-            // Dynamic-index reads: signal-backed element arrays cover the
-            // descriptor's whole signal range statically so the block wakes on
-            // any element write instead of running unconditionally. Packed-RAM
-            // targets have no plane words to watch and stay always-active.
-            Some(Op::SigRangeDyn) => {
-                let sw = width(f[1]);
-                push_range(reads, f[1], 0, sw.saturating_sub(1));
-            }
-            Some(Op::ElemLoad) | Some(Op::WElemLoad) => {
-                match elem_signal_range(program, f[0]) {
-                    Some((first, last)) => {
-                        for s in first..=last {
-                            let sw = width(s);
-                            push_range(reads, s, 0, sw.saturating_sub(1));
-                        }
-                    }
-                    None => dynamic_read = true,
-                }
-            }
-            Some(Op::NbaFromElem) | Some(Op::WNbaFromElem) => {
-                let swi = width(f[2]);
-                push_range(reads, f[2], 0, swi.saturating_sub(1));
-                match elem_signal_range(program, f[0]) {
-                    Some((first, last)) => {
-                        for s in first..=last {
-                            let sw = width(s);
-                            push_range(reads, s, 0, sw.saturating_sub(1));
-                        }
-                    }
-                    None => dynamic_read = true,
-                }
-            }
-            Some(Op::ElemStoreNbaFromSig) => {
-                let sw = width(f[2]);
-                push_range(reads, f[2], 0, sw.saturating_sub(1));
-            }
-            // ---- blocking (plane) writes --------------------------------
-            Some(Op::Store) => {
-                push_range(writes, f[0], 0, f[2].count_ones().saturating_sub(1));
-            }
-            Some(Op::ConstStore) => {
-                push_range(writes, f[2], 0, f[3].count_ones().saturating_sub(1));
-            }
-            Some(Op::RangeStore) => {
-                push_range(writes, f[0], f[2], f[1]);
-            }
-            Some(Op::WStore) => {
-                let sw = width(f[0]);
-                push_range(writes, f[0], 0, sw.saturating_sub(1));
-            }
-            Some(Op::WRangeStore) => {
-                push_range(writes, f[0], f[1], f[1].saturating_add(f[3].saturating_sub(1)));
-            }
-            Some(Op::RangeFillW) => {
-                push_range(writes, f[0], f[2], f[1]);
-            }
-            Some(Op::RangeStoreW) => {
-                push_range(writes, f[0], f[2], f[1]);
-            }
-            Some(Op::BitStoreDyn) | Some(Op::RangeStoreDyn) => {
-                let sw = width(f[0]);
-                push_range(writes, f[0], 0, sw.saturating_sub(1));
-            }
-            Some(Op::ElemStore) | Some(Op::WElemStore) => {
-                if let Some((first, last)) = elem_signal_range(program, f[0]) {
-                    for s in first..=last {
-                        let sw = width(s);
-                        push_range(writes, s, 0, sw.saturating_sub(1));
+                Some(st) => {
+                    let inter = state_intersect(st, &out);
+                    if inter != *st {
+                        *st = inter;
+                        work.push(s);
                     }
                 }
             }
-            // NBA-only stores, register arithmetic, control flow, constants:
-            // no signal-plane access. Listed explicitly so a future opcode
-            // touching the plane cannot slip through unclassified.
-            Some(Op::Halt)
-            | Some(Op::Const)
-            | Some(Op::Bit)
-            | Some(Op::Range)
-            | Some(Op::Xor)
-            | Some(Op::And)
-            | Some(Op::Or)
-            | Some(Op::Not)
-            | Some(Op::XorC)
-            | Some(Op::EqC)
-            | Some(Op::Add)
-            | Some(Op::Sub)
-            | Some(Op::Mul)
-            | Some(Op::Mod)
-            | Some(Op::Div)
-            | Some(Op::Negate)
-            | Some(Op::Mask)
-            | Some(Op::Shl)
-            | Some(Op::Shr)
-            | Some(Op::AShr)
-            | Some(Op::Eq)
-            | Some(Op::Neq)
-            | Some(Op::Lt)
-            | Some(Op::Leq)
-            | Some(Op::Gt)
-            | Some(Op::Geq)
-            | Some(Op::CmpS)
-            | Some(Op::Sel)
-            | Some(Op::LogNot)
-            | Some(Op::LogAnd)
-            | Some(Op::LogOr)
-            | Some(Op::RedOr)
-            | Some(Op::RedAnd)
-            | Some(Op::RedXor)
-            | Some(Op::Concat2)
-            | Some(Op::StoreNba)
-            | Some(Op::ConstStoreNba)
-            | Some(Op::RangeStoreNba)
-            | Some(Op::BrFalse)
-            | Some(Op::BrNz)
-            | Some(Op::Jmp)
-            | Some(Op::Nop)
-            | Some(Op::WConst)
-            | Some(Op::WXor)
-            | Some(Op::WAnd)
-            | Some(Op::WOr)
-            | Some(Op::WNot)
-            | Some(Op::WSel)
-            | Some(Op::WConcatPart)
-            | Some(Op::WMask)
-            | Some(Op::WRepl)
-            | Some(Op::WStoreNba)
-            | Some(Op::WRangeStoreNba)
-            | Some(Op::WRedOr)
-            | Some(Op::WRedAnd)
-            | Some(Op::WRangeFromW)
-            | Some(Op::WBitFromW)
-            | Some(Op::WFromN)
-            | Some(Op::NFromW)
-            | Some(Op::WCopy)
-            | Some(Op::CaseJmp)
-            | Some(Op::CaseMaskJmp)
-            | Some(Op::BitDyn)
-            | Some(Op::RangeSelW)
-            | Some(Op::RangeStoreNbaDyn)
-            | Some(Op::ElemStoreNba)
-            | Some(Op::WRange)
-            | Some(Op::WAShr)
-            | Some(Op::RangeFillNbaW)
-            | Some(Op::RangeStoreNbaW)
-            | Some(Op::DivS)
-            | Some(Op::WElemStoreNba)
-            | Some(Op::WAdd64)
-            | Some(Op::WSub64)
-            | Some(Op::WCmp64)
-            | Some(Op::WNeg64)
-            | Some(Op::WRedXor)
-            | Some(Op::SExt)
-            | Some(Op::WMul64)
-            | Some(Op::Finish)
-            | Some(Op::WShl)
-            | Some(Op::WShr)
-            | Some(Op::Concat3)
-            | Some(Op::Const2) => {}
-            // Unknown opcode or a future plane-touching op: fail loudly here
-            // instead of silently mis-ordering settle blocks.
-            other => panic!(
-                "settle layering: opcode {other:?} (f={f:?}) is not classified \
-                 in the signal-plane read/write table (block {bi})"
-            ),
+        }
+    }
+    for pc in 0..len {
+        let Some(st) = &in_states[pc] else {
+            continue;
+        };
+        for &(sig, lo, hi) in &ops[pc].0 {
+            match st.get(&sig) {
+                None => push_range(reads, sig, lo, hi),
+                Some(cov) => {
+                    for (ulo, uhi) in state_uncovered(lo, hi, cov) {
+                        push_range(reads, sig, ulo, uhi);
+                    }
+                }
+            }
         }
     }
     dynamic_read
 }
 
-/// Iterative Tarjan over `succ`: returns a per-node "is in a cycle" flag —
-/// members of strongly-connected components of size > 1 plus the explicit
-/// `self_loops` (read-write self-edges carry no graph edge, so they are
-/// marked directly).
-fn tarjan_cycle_members(succ: &[Vec<usize>], self_loops: &[usize]) -> Vec<bool> {
+/// Iterative Tarjan over `succ`: returns `(comp_of, comps)`, the component
+/// index of every node and the component member lists (positions, sorted).
+fn tarjan_sccs(succ: &[Vec<usize>]) -> (Vec<usize>, Vec<Vec<usize>>) {
     let n = succ.len();
     let mut index = vec![u32::MAX; n];
     let mut low = vec![0u32; n];
     let mut on_stack = vec![false; n];
+    let mut comp_of = vec![usize::MAX; n];
+    let mut comps: Vec<Vec<usize>> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
     let mut counter = 0u32;
-    let mut is_cycle = vec![false; n];
-    for &s in self_loops {
-        is_cycle[s] = true;
-    }
     for root in 0..n {
         if index[root] != u32::MAX {
             continue;
@@ -426,16 +586,17 @@ fn tarjan_cycle_members(succ: &[Vec<usize>], self_loops: &[usize]) -> Vec<bool> 
                             break;
                         }
                     }
-                    if popped.len() > 1 {
-                        for m in popped {
-                            is_cycle[m] = true;
-                        }
+                    popped.sort_unstable();
+                    let ci = comps.len();
+                    for &m in &popped {
+                        comp_of[m] = ci;
                     }
+                    comps.push(popped);
                 }
             }
         }
     }
-    is_cycle
+    (comp_of, comps)
 }
 
 /// Build the settle execution order for `program`.
@@ -464,6 +625,7 @@ pub fn build(program: &Program) -> Layering {
             block_reads: Vec::new(),
             word_readers_offs: Vec::new(),
             word_readers: Vec::new(),
+            cycle_sccs: Vec::new(),
         };
     }
 
@@ -494,7 +656,6 @@ pub fn build(program: &Program) -> Layering {
     // the same signal (bit-granular, so disjoint bit ranges of one shared
     // signal never alias into a false cycle).
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n_comb];
-    let mut indeg = vec![0u32; n_comb];
     let self_loop_blocks: Vec<u32> = comb_writes
         .iter()
         .zip(&comb_reads)
@@ -505,9 +666,8 @@ pub fn build(program: &Program) -> Layering {
         })
         .map(|(i, _)| comb[i] as u32)
         .collect();
-    // Writer pairs whose write ranges overlap: last-writer-wins order must
-    // be preserved, so they are aligned onto one layer (fixed point below).
-    let mut align_pairs: Vec<(usize, usize)> = Vec::new();
+    // Reader dependency edges: writer -> reader whenever the writer's bit
+    // range overlaps bits the reader observes from the pre-block plane.
     for (bpos, reads) in comb_reads.iter().enumerate() {
         for (s, rr) in reads.iter() {
             if let Some(ws) = writer_ranges.get(s) {
@@ -515,145 +675,92 @@ pub fn build(program: &Program) -> Layering {
                     if apos == bpos {
                         continue;
                     }
-                    for &(rlo, rhi) in rr.iter() {
-                        if wlo <= rhi && rlo <= whi {
-                            succ[apos].push(bpos);
-                            indeg[bpos] += 1;
-                            break;
-                        }
+                    if rr.iter().any(|&(rlo, rhi)| wlo <= rhi && rlo <= whi) {
+                        succ[apos].push(bpos);
                     }
                 }
             }
         }
     }
+    // Legacy settle runs comb blocks in block-id order, so among several
+    // blocks writing overlapping bits of one signal the highest block id is
+    // the last writer and wins. Order the earlier writer strictly before the
+    // later one instead of forcing them onto one layer: this preserves the
+    // legacy winner while still allowing full topological layering.
     for ws in writer_ranges.values() {
         for i in 0..ws.len() {
             for j in (i + 1)..ws.len() {
                 let (a, alo, ahi) = ws[i];
                 let (b, blo, bhi) = ws[j];
-                if alo <= bhi && blo <= ahi {
-                    align_pairs.push((a, b));
+                if alo <= bhi && blo <= ahi && a != b {
+                    let (first, second) = if a < b { (a, b) } else { (b, a) };
+                    succ[first].push(second);
                 }
             }
         }
     }
 
-    // Tarjan SCC (iterative): cycle members = SCCs of size > 1 plus
-    // read-write self-loops. Real RTL comb loops (decoder interlocks,
-    // priority-arbitration chains) converge by iterative re-execution at
-    // runtime — the same delta-cycle semantics the event-driven scheduler
-    // uses — so cycle members keep a layer position but always execute and
-    // may run many times per settle.
+    // SCC decomposition of the dependency graph (writer-order edges plus
+    // read-write self-loops). Each cyclic component is a unit that the
+    // runtime iterates to a local fixed point inside its own layer; the
+    // condensation is a DAG, so layers follow its topological order.
     let self_loop_positions: Vec<usize> = self_loop_blocks
         .iter()
         .filter_map(|b| comb.iter().position(|&c| c == *b as usize))
         .collect();
-    let cycle_member = tarjan_cycle_members(&succ, &self_loop_positions);
+    let (comp_of, raw_comps) = tarjan_sccs(&succ);
+    let n_comp = raw_comps.len();
+    let mut comp_cyclic = vec![false; n_comp];
+    for &s in &self_loop_positions {
+        comp_cyclic[comp_of[s]] = true;
+    }
+    for (ci, comp) in raw_comps.iter().enumerate() {
+        if comp.len() > 1 {
+            comp_cyclic[ci] = true;
+        }
+    }
+    let cycle_member: Vec<bool> = (0..n_comb).map(|i| comp_cyclic[comp_of[i]]).collect();
     let has_cycle = cycle_member.iter().any(|&m| m);
 
-    // Sub-graph Kahn over the acyclic remainder: cycle members sit at their
-    // own layer and re-run every round, so edges leaving them are runtime
-    // propagation, not static order constraints.
-    let mut layer = vec![0u32; n_comb];
-    let mut indeg_sub = vec![0u32; n_comb];
+    // Condensation graph (deduplicated) and longest-path layering.
+    let mut comp_succ: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_comp];
     for a in 0..n_comb {
-        if cycle_member[a] {
-            continue;
-        }
+        let ca = comp_of[a];
         for &b in &succ[a] {
-            if !cycle_member[b] {
-                indeg_sub[b] += 1;
+            let cb = comp_of[b];
+            if ca != cb {
+                comp_succ[ca].insert(cb);
             }
         }
     }
-    let mut frontier: Vec<usize> = (0..n_comb)
-        .filter(|&i| !cycle_member[i] && indeg_sub[i] == 0)
-        .collect();
-    let mut cur_layer = 0u32;
+    let mut comp_indeg = vec![0u32; n_comp];
+    for ca in 0..n_comp {
+        for &cb in &comp_succ[ca] {
+            comp_indeg[cb] += 1;
+        }
+    }
+    let mut comp_layer = vec![0u32; n_comp];
+    let mut frontier: Vec<usize> = (0..n_comp).filter(|&c| comp_indeg[c] == 0).collect();
     let mut processed = 0usize;
     while !frontier.is_empty() {
         let mut next = Vec::new();
-        for &a in &frontier {
-            layer[a] = cur_layer;
-        }
-        for &a in &frontier {
-            for &b in &succ[a] {
-                if !cycle_member[b] {
-                    indeg_sub[b] -= 1;
-                    if indeg_sub[b] == 0 {
-                        next.push(b);
-                    }
+        for &ca in &frontier {
+            let nl = comp_layer[ca] + 1;
+            for &cb in &comp_succ[ca] {
+                if comp_layer[cb] < nl {
+                    comp_layer[cb] = nl;
+                }
+                comp_indeg[cb] -= 1;
+                if comp_indeg[cb] == 0 {
+                    next.push(cb);
                 }
             }
         }
         processed += frontier.len();
-        cur_layer += 1;
         frontier = next;
     }
-    debug_assert_eq!(processed, n_comb - cycle_member.iter().filter(|&&m| m).count());
-
-    // Joint fixed point over the acyclic blocks: dependency constraints
-    // (reader strictly above its deepest writer) plus writer alignment
-    // (writers whose ranges overlap share one layer, preserving
-    // last-writer-wins by block id). Cycle members do not participate —
-    // they all sit in one dedicated top layer and iterate in place.
-    let align_pairs: Vec<(usize, usize)> = align_pairs
-        .into_iter()
-        .filter(|&(a, b)| !cycle_member[a] && !cycle_member[b])
-        .collect();
-    let mut guard = 0usize;
-    loop {
-        guard += 1;
-        assert!(
-            guard <= n_comb + 8,
-            "settle layering: alignment fixed point did not converge"
-        );
-        let mut changed = false;
-        for a in 0..n_comb {
-            if cycle_member[a] {
-                continue;
-            }
-            for &b in &succ[a] {
-                if !cycle_member[b] && layer[b] <= layer[a] {
-                    layer[b] = layer[a] + 1;
-                    changed = true;
-                }
-            }
-        }
-        for &(a, b) in &align_pairs {
-            let m = layer[a].max(layer[b]);
-            if layer[a] != m || layer[b] != m {
-                layer[a] = m;
-                layer[b] = m;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    // Cycle members: one dedicated top layer above every acyclic block. The
-    // executors iterate this last layer to a fixed point in place (each
-    // inner pass re-runs all cycle members and merges their stores before
-    // the next pass), which matches the delta-cycle settling of the
-    // event-driven scheduler; the outer wavefront rounds only shuttle values
-    // between the cycle core and the acyclic blocks around it.
-    let acyclic_layers = layer
-        .iter()
-        .enumerate()
-        .filter(|(p, _)| !cycle_member[*p])
-        .map(|(_, &l)| l)
-        .max()
-        .map(|m| m + 1)
-        .unwrap_or(0);
-    if has_cycle {
-        for (pos, l) in layer.iter_mut().enumerate() {
-            if cycle_member[pos] {
-                *l = acyclic_layers;
-            }
-        }
-    }
+    debug_assert_eq!(processed, n_comp, "condensation must be acyclic");
+    let layer: Vec<u32> = (0..n_comb).map(|i| comp_layer[comp_of[i]]).collect();
 
     let mut order: Vec<(u32, u32)> = comb
         .iter()
@@ -764,6 +871,12 @@ pub fn build(program: &Program) -> Layering {
         block_reads,
         word_readers_offs,
         word_readers,
+        cycle_sccs: raw_comps
+            .iter()
+            .enumerate()
+            .filter(|(ci, _)| comp_cyclic[*ci])
+            .map(|(_, c)| c.iter().map(|&p| comb[p] as u32).collect())
+            .collect(),
     }
 }
 
@@ -819,6 +932,7 @@ mod tests {
         block_layer: Vec::new(),
         word_readers_offs: Vec::new(),
         word_readers: Vec::new(),
+            auto_clock: false,
         };
         p.finalize();
         p
@@ -905,16 +1019,19 @@ mod tests {
         let l = build(&p);
         assert!(l.has_cycle);
         assert_eq!(l.cycle_blocks, vec![1], "the latch is the cycle member");
-        // The acyclic block keeps layer 0; the cycle member is pushed to the
-        // dedicated top layer, where the executors iterate it in place.
-        assert_eq!(l.order, vec![2, 1]);
-        assert_eq!(l.max_comb_layer, 2);
+        // The latch has no comb dependencies, so it sits in layer 0 alongside
+        // the independent acyclic block; the runtime iterates layer 0 to a
+        // local fixed point because it holds a cycle member.
+        assert_eq!(l.order, vec![1, 2]);
+        assert_eq!(l.max_comb_layer, 1);
+        assert_eq!(l.cycle_sccs, vec![vec![1]]);
     }
 
     #[test]
-    fn signal_level_pseudo_cycle_falls_back() {
-        // b1: s2 = s3 ; b2: s3 = s2 — a signal-level cycle the bit-level
-        // analysis could see through but we do not attempt: fall back.
+    fn signal_level_cycle_is_iterated_in_its_layer() {
+        // b1: s2 = s3 ; b2: s3 = s2 — a genuine two-block comb loop. Both
+        // blocks form one SCC component sharing a layer (the runtime iterates
+        // that layer to a fixed point).
         let p = prog(
             vec![
                 (BlockKind::Clocked, vec![]),
@@ -926,6 +1043,64 @@ mod tests {
         let l = build(&p);
         assert!(l.has_cycle);
         assert_eq!(l.order, vec![1, 2]);
+        assert_eq!(l.cycle_sccs, vec![vec![1, 2]]);
+        assert_eq!(l.max_comb_layer, 1);
+    }
+
+    #[test]
+    fn read_after_write_self_access_is_not_a_cycle() {
+        // b1 computes a temporary in the same block and then reads it back:
+        // the read observes the fresh write, not the pre-block plane, so b1
+        // must not be classified as a read-write self-loop.
+        let p = prog(
+            vec![
+                (BlockKind::Clocked, vec![]),
+                (BlockKind::Comb, vec![load(0, 2), store(0, 0), load(1, 0), store(1, 1)]),
+            ],
+            &[8, 8, 8],
+        );
+        let l = build(&p);
+        assert!(!l.has_cycle, "read-after-write temp must not form a cycle");
+        assert_eq!(l.order, vec![1]);
+    }
+
+    #[test]
+    fn read_before_write_self_access_is_a_cycle() {
+        // b1 reads s0 before writing s0: its outputs depend on the pre-block
+        // value, a genuine read-write self-loop.
+        let p = prog(
+            vec![
+                (BlockKind::Clocked, vec![]),
+                (BlockKind::Comb, vec![load(0, 1), store(1, 0), store(1, 1)]),
+            ],
+            &[8, 8],
+        );
+        let l = build(&p);
+        assert!(l.has_cycle);
+        assert_eq!(l.cycle_sccs, vec![vec![1]]);
+    }
+
+    #[test]
+    fn cyclic_component_sits_between_its_dependency_layers() {
+        // b1 (acyclic) writes s0; b2/b3 form a cycle reading s0 and writing
+        // s1; b4 (acyclic) reads s1. The cycle component must sit between
+        // b1's layer and b4's layer, not in a single top layer.
+        let p = prog(
+            vec![
+                (BlockKind::Clocked, vec![]),
+                (BlockKind::Comb, vec![load(0, 5), store(0, 0)]), // b1: s0 = r5
+                (BlockKind::Comb, vec![load(0, 0), load(1, 3), store(1, 1)]), // b2: s1 = s3 (reads s0 too)
+                (BlockKind::Comb, vec![load(0, 1), store(3, 0)]), // b3: s3 = s1
+                (BlockKind::Comb, vec![load(0, 3), store(4, 0)]), // b4: s4 = s3
+            ],
+            &[8, 8, 8, 8, 8, 8],
+        );
+        let l = build(&p);
+        assert!(l.has_cycle);
+        let ly = |b: u32| l.block_layer[b as usize];
+        assert!(ly(1) < ly(2), "b1 before the cycle component");
+        assert_eq!(ly(2), ly(3), "cycle members share one layer");
+        assert!(ly(3) < ly(4), "cycle component before b4");
     }
 
     #[test]

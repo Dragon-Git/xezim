@@ -561,6 +561,12 @@ pub struct Program {
     /// `(layer, block)` order. Enables sparse dirty-word event dispatch.
     pub word_readers_offs: Vec<u32>,
     pub word_readers: Vec<u32>,
+    /// The design is driven by one externally supplied clock network (every
+    /// clocked block belongs to it and no clock is generated sequentially):
+    /// the executors treat one device cycle as one clock period and run all
+    /// clocked blocks each cycle instead of waiting for clock/reset edges the
+    /// device never toggles.
+    pub auto_clock: bool,
 }
 
 impl Program {
@@ -717,13 +723,13 @@ impl Program {
     /// legacy single-clock, reset-free schedule runs all clocked blocks once
     /// per tick and keeps its original hot path and buffer layout.
     pub fn event_mode(&self) -> bool {
+        if self.auto_clock {
+            return false;
+        }
         let mut clocks = Vec::new();
         for b in self.clocked_blocks().map(|(_, b)| b) {
             if b.event != 0 {
                 return true;
-            }
-            if b.edge == 0 {
-                continue;
             }
             let key = (b.clock_sig, b.edge);
             if !clocks.contains(&key) {
@@ -932,6 +938,7 @@ mod tests {
             block_layer: Vec::new(),
             word_readers_offs: Vec::new(),
             word_readers: Vec::new(),
+                auto_clock: false,
         };
         program.finalize();
         let words = program.insn_words();

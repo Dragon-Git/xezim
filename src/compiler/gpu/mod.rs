@@ -169,7 +169,11 @@ mod tests {
                 let specialized = src
                     .replace("@XEZIM_FOUR_STATE@", &four.to_string())
                     .replace("@XEZIM_OLDW_WORDS@", "2")
-                    .replace("@XEZIM_PRIVATE_REGS@", "1");
+                    .replace("@XEZIM_PRIVATE_REGS@", "1")
+                    .replace("@XEZIM_PRIVATE_REGS_ON@", "1")
+                    .replace("@XEZIM_PRUNE_ON@", "1")
+                    .replace("@XEZIM_EVENT_MODE@", "0")
+                    .replace("@XEZIM_REG_WORDS@", "1");
                 let module = match naga::front::wgsl::parse_str(&specialized) {
                     Ok(m) => m,
                     Err(e) => panic!(

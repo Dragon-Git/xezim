@@ -224,6 +224,39 @@ fn main() {
             .collect()
     };
 
+    if let Ok(target) = std::env::var("XEZIM_SIG_DIAG") {
+        if let Some(sig) = design.names.iter().position(|n| n == &target || n.ends_with(&target)) {
+            let sig = sig as u32;
+            println!("sig-diag: {} id={} offset={} width={} tsx/4state={}", design.names[sig as usize], sig, program.signals[sig as usize].offset, program.signals[sig as usize].width, program.four_state);
+            for (bi, b) in program.blocks.iter().enumerate() {
+                for i in 0..b.len {
+                    let insn = &program.insns[(b.start + i) as usize];
+                    use xezim::compiler::gpu::ir::Op;
+                    let f = insn.f;
+                    let writes = match Op::from_code(insn.op) {
+                        Some(Op::Store) | Some(Op::RangeStore) | Some(Op::WStore) | Some(Op::WRangeStore)
+                        | Some(Op::RangeFillW) | Some(Op::RangeStoreW) | Some(Op::BitStoreDyn)
+                        | Some(Op::RangeStoreDyn) | Some(Op::StoreNba) | Some(Op::ConstStoreNba)
+                        | Some(Op::RangeStoreNba) | Some(Op::WStoreNba) | Some(Op::WRangeStoreNba)
+                        | Some(Op::RangeStoreNbaDyn) | Some(Op::RangeFillNbaW) | Some(Op::RangeStoreNbaW) => f[0] == sig,
+                        Some(Op::ConstStore) => f[2] == sig,
+                        Some(Op::SigStore) => f[2] == sig,
+                        Some(Op::ElemStore) | Some(Op::WElemStore) => {
+                            let e = f[0] as usize;
+                            let first = program.elem_words.get(e).copied().unwrap_or(u32::MAX);
+                            let lo = program.elem_words.get(e + 1).copied().unwrap_or(0);
+                            let hi = program.elem_words.get(e + 2).copied().unwrap_or(0);
+                            first <= sig && sig <= first + (hi.saturating_sub(lo))
+                        }
+                        _ => false,
+                    };
+                    if writes {
+                        println!("  block {bi} kind={:?} insn+{i} op={:?} f={:?}", b.kind, insn.op, f);
+                    }
+                }
+            }
+        }
+    }
     if std::env::var_os("XEZIM_CLK_DIAG").is_some() {
         let mut sigs = std::collections::BTreeMap::new();
         let mut edges = std::collections::BTreeMap::new();
@@ -470,8 +503,35 @@ fn main() {
             let n = batch.sig_stride as usize;
             if let Some(gx) = batch.signals_xz.as_ref().map(|all| &all[..n]) {
                 for (i, &rv) in rx.iter().enumerate() {
-                    if gx.get(i).copied().unwrap_or(0) != rv {
+                    let gv = gx.get(i).copied().unwrap_or(0);
+                    if gv != rv {
                         xz_diff += 1;
+                        if xz_diff <= 8 {
+                            println!("  xz diff word {i}: gpu={gv:#x} ref={rv:#x}");
+                            if let Some((sig, meta)) = program
+                                .signals
+                                .iter()
+                                .enumerate()
+                                .find(|(_, m)| (m.offset..m.offset + m.words).contains(&(i as u32)))
+                            {
+                                let nm = design.names.get(sig).cloned().unwrap_or_default();
+                                let cpu = sim_run.get_signal_value(&nm);
+                                println!(
+                                    "    sig {sig} {nm} off={} width={} cpu_has_xz={:?} cpu_bits={:x?}",
+                                    meta.offset,
+                                    meta.width,
+                                    cpu.as_ref().map(|v| v.has_xz()),
+                                    cpu.as_ref().and_then(|v| v.to_u64())
+                                );
+                                if let Some(full) = design
+                                    .names
+                                    .iter()
+                                    .position(|n| n.ends_with(nm.rsplit('.').next().unwrap_or("")))
+                                {
+                                    let _ = full;
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -229,7 +229,9 @@ struct Lane<'a> {
     /// set each executing block contributes, and the blocks already executed
     /// in the current settle.
     dirty: Vec<u32>,
-    dirty_next: Vec<u32>,
+    /// Chronological deduplicated list of plane words whose `dirty` bit was
+    /// set since the last settle (word -> readers event queue).
+    dirty_list: Vec<u32>,
     prune: bool,
     /// Any net plane change since the current wavefront round started.
     round_changed: bool,
@@ -239,6 +241,7 @@ struct Lane<'a> {
     dbg_block_runs: u64,
     dbg_insns: u64,
     dbg_exec: u64,
+    dbg_ops: Vec<u64>,
 }
 
 impl<'a> Lane<'a> {
@@ -611,6 +614,9 @@ impl<'a> Lane<'a> {
             }
             self.dbg_exec += 1;
             let insn = self.p.insns[(b.start + pc) as usize];
+            if (insn.op as usize) < self.dbg_ops.len() {
+                self.dbg_ops[insn.op as usize] += 1;
+            }
             let f = insn.f;
             if std::env::var_os("XEZIM_REF_TRACE").is_some() {
                 eprintln!("[ref-trace] bi={bi} pc={pc} op={:?} f={f:?}", Op::from_code(insn.op));
@@ -2606,7 +2612,12 @@ impl<'a> Lane<'a> {
     /// plane index (`sig_offset + word`), matching the pruning tables.
     fn mark_dirty(&mut self, word: u32) {
         if self.prune {
-            self.dirty_next[(word / 32) as usize] |= 1u32 << (word % 32);
+            let w = (word / 32) as usize;
+            let bit = 1u32 << (word % 32);
+            if self.dirty[w] & bit == 0 {
+                self.dirty[w] |= bit;
+                self.dirty_list.push(word);
+            }
             self.round_changed = true;
         }
     }
@@ -2933,6 +2944,10 @@ impl<'a> Lane<'a> {
     }
 }
 
+fn n_layers_dbg(program: &Program) -> usize {
+    program.max_comb_layer as usize
+}
+
 fn edge_plane_words(program: &Program) -> usize {
     ((program.signals.len() + 31) / 32).max(1)
 }
@@ -3005,7 +3020,8 @@ pub fn run_lane_with_commands(
     // XEZIM_NO_PRUNE override; otherwise the layered/legacy full-block settle
     // below runs instead.
     let prune = !program.layer_blocks.is_empty()
-        && std::env::var_os("XEZIM_NO_PRUNE").is_none();
+        && std::env::var_os("XEZIM_NO_PRUNE").is_none()
+        && std::env::var_os("XEZIM_REF_NO_PRUNE").is_none();
     let dirty_words = (program.sig_stride as usize + 31) / 32;
     let mut sigs = vec![0u32; program.sig_stride as usize];
     for sig in 0..program.signals.len() {
@@ -3047,7 +3063,7 @@ pub fn run_lane_with_commands(
         fault_pc: 0,
         settle_watch: Vec::new(),
         dirty: vec![0u32; dirty_words],
-        dirty_next: vec![0u32; dirty_words],
+        dirty_list: Vec::new(),
         prune,
         round_changed: false,
         dbg_nba_entries: 0,
@@ -3055,6 +3071,7 @@ pub fn run_lane_with_commands(
         dbg_block_runs: 0,
         dbg_insns: 0,
         dbg_exec: 0,
+        dbg_ops: vec![0u64; 128],
     };
     let n_clocked = program.clocked_blocks().count() as u32;
     // One-pass settle: comb blocks in topological (layer, block-id) order so
@@ -3081,6 +3098,8 @@ pub fn run_lane_with_commands(
     let mut dbg_clk_exec = 0u64;
     let mut dbg_cyc_exec = 0u64;
     let mut dbg_all_exec = 0u64;
+    let mut dbg_layer_runs: Vec<u64> = Vec::new();
+    let mut dbg_layer_passes: Vec<u64> = Vec::new();
     let event_mode = program.event_mode();
     let edge_plane = edge_plane_words(program);
     let mut edge_state = vec![0u32; program.edge_state_words() as usize];
@@ -3208,135 +3227,219 @@ pub fn run_lane_with_commands(
         // wavefront does the same once, on cycle 0.
         let first_settle = cycle == 0;
         if prune {
-            // Wavefront settle. Acyclic layers run acyclic comb blocks when
-            // their read set carries a dirty bit; the dedicated top layer
-            // (all cycle members — real RTL comb loops) iterates in place:
-            // each inner pass re-runs every cycle member and merges their
-            // stores, matching the event scheduler's delta-cycle settling,
-            // until a pass produces no net change. Outer rounds shuttle
-            // values between the cycle core and the acyclic layers around
-            // it until a whole round is change-free. Seed dirty (pokes,
-            // clocked stores, NBA commits) primes the first round. No
-            // full-plane snapshot: mark_dirty fires only on net change, so
-            // clear-then-rewrite blocks cannot fake progress.
-            for w in 0..lane.dirty.len() {
-                lane.dirty[w] |= lane.dirty_next[w];
-                lane.dirty_next[w] = 0;
+            // Wavefront settle mirroring the GPU kernels: layers in SCC
+            // condensation order; each layer runs only blocks woken by dirty
+            // plane words through the reverse (word -> readers) index. A layer
+            // holding a cyclic SCC component iterates its active list to a
+            // local fixed point before the sweep continues. The sweep repeats
+            // only when a late event wakes a block in an already-passed layer.
+            let n_blocks = program.blocks.len();
+            let n_layers = program.max_comb_layer as usize;
+            let mut layer_active: Vec<Vec<u32>> = vec![Vec::new(); n_layers];
+            let mut seen = vec![false; n_blocks];
+            let mut layer_cyclic = vec![false; n_layers];
+            if dbg_layer_runs.len() < n_layers {
+                dbg_layer_runs.resize(n_layers, 0);
+                dbg_layer_passes.resize(n_layers, 0);
             }
-            let has_cyc = program.cycle_member_bits.iter().any(|&w| w != 0);
-            let acyc_end = if has_cyc {
-                program.max_comb_layer - 1
-            } else {
-                program.max_comb_layer
-            };
+            for layer in 0..n_layers {
+                let lo = program.layer_block_offs[layer] as usize;
+                let hi = program.layer_block_offs[layer + 1] as usize;
+                for &k in &program.layer_blocks[lo..hi] {
+                    let k = k as usize;
+                    if (program.cycle_member_bits[k / 32] >> (k % 32)) & 1 != 0 {
+                        layer_cyclic[layer] = true;
+                    }
+                }
+            }
             let mut round = 0u32;
             let mut settled_ok = false;
-            // Net-change detection uses whole-plane snapshots: a
-            // clear-then-rewrite block (mhpmevent pattern) fires mark_dirty
-            // twice per execution but leaves the net plane unchanged, so
-            // event side-effects cannot drive the fixed point.
-            let plane_changed = |lane: &Lane, a: &[u32], b: &[u32]| -> bool {
-                lane.sigs != a || (lane.p.four_state && lane.sigs_xz != b)
-            };
             'wave: loop {
                 round += 1;
                 c_rounds += 1;
                 if round > program.max_settle {
-                    break 'wave;
+                    break;
                 }
-                let outer_v = lane.sigs.clone();
-                let outer_x = if program.four_state {
-                    lane.sigs_xz.clone()
-                } else {
-                    Vec::new()
-                };
-                for layer in 0..acyc_end {
-                    let lo = program.layer_block_offs[layer as usize] as usize;
-                    let hi = program.layer_block_offs[layer as usize + 1] as usize;
-                    for &k in &program.layer_blocks[lo..hi] {
-                        let mut active = first_settle
-                            || program.dynamic_read_bits[k as usize / 32]
-                                & (1u32 << (k % 32))
-                                != 0;
-                        if !active {
-                            // Read entries are plane word indices; the dirty
-                            // bitmap carries one bit per plane word.
-                            let r_lo = program.block_reads_offs[k as usize] as usize;
-                            let r_hi = program.block_reads_offs[k as usize + 1] as usize;
-                            for &pw in &program.block_reads[r_lo..r_hi] {
-                                if lane.dirty[(pw / 32) as usize] & (1u32 << (pw % 32)) != 0 {
-                                    active = true;
-                                    break;
-                                }
+                for v in layer_active.iter_mut() {
+                    v.clear();
+                }
+                seen.fill(false);
+                let mut late = false;
+                // Seed: the first settle evaluates every comb block (packed
+                // time-zero images leave comb outputs unmaterialized);
+                // runtime-index readers stay permanently active.
+                if first_settle {
+                    for layer in 0..n_layers {
+                        let lo = program.layer_block_offs[layer] as usize;
+                        let hi = program.layer_block_offs[layer + 1] as usize;
+                        for &k in &program.layer_blocks[lo..hi] {
+                            let ki = k as usize;
+                            if !seen[ki] {
+                                seen[ki] = true;
+                                layer_active[layer].push(k);
                             }
                         }
-                        if !active {
-                            continue;
-                        }
-                        active_blocks += 1;
-                        c_acyc += 1;
-                        let rc = lane.run_block(k);
-                        if rc != ST_OK {
-                            status = rc;
-                            fault = lane.fault_pc;
-                            break 'cycles;
-                        }
-                    }
-                    // Propagate this layer's stores to the next layer's
-                    // readers.
-                    for w in 0..lane.dirty.len() {
-                        lane.dirty[w] |= lane.dirty_next[w];
-                        lane.dirty_next[w] = 0;
                     }
                 }
-                let mut outer_changed = plane_changed(&lane, &outer_v, &outer_x);
-                if has_cyc {
-                    let exec_cyc_start = lane.dbg_exec;
-                    let lo = program.layer_block_offs[acyc_end as usize] as usize;
-                    let hi = program.layer_block_offs[acyc_end as usize + 1] as usize;
-                    let mut inner = 0u32;
-                    loop {
-                        inner += 1;
-                        c_passes += 1;
-                        if inner > program.max_settle {
-                            break 'wave;
+                for (bi, w) in program.dynamic_read_bits.iter().enumerate() {
+                    let mut bits = *w;
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros();
+                        let b = (bi * 32) as u32 + bit;
+                        let bi2 = b as usize;
+                        if bi2 < n_blocks && !seen[bi2] {
+                            seen[bi2] = true;
+                            let l = program.block_layer[bi2] as usize;
+                            layer_active[l].push(b);
                         }
-                        let inner_v = lane.sigs.clone();
-                        let inner_x = if program.four_state {
-                            lane.sigs_xz.clone()
-                        } else {
-                            Vec::new()
-                        };
-                        for &k in &program.layer_blocks[lo..hi] {
+                        bits &= bits - 1;
+                    }
+                }
+                let mut cursor = 0usize;
+                let mut failed = false;
+                for layer in 0..n_layers {
+                    while cursor < lane.dirty_list.len() {
+                        let pw = lane.dirty_list[cursor] as usize;
+                        cursor += 1;
+                        if pw + 1 >= program.word_readers_offs.len() {
+                            continue;
+                        }
+                        let r0 = program.word_readers_offs[pw] as usize;
+                        let r1 = program.word_readers_offs[pw + 1] as usize;
+                        for &b in &program.word_readers[r0..r1] {
+                            let bi = b as usize;
+                            if seen[bi] {
+                                continue;
+                            }
+                            seen[bi] = true;
+                            let l = program.block_layer[bi] as usize;
+                            if l < layer {
+                                late = true;
+                            }
+                            layer_active[l].push(b);
+                        }
+                    }
+                    if layer_active[layer].is_empty() {
+                        continue;
+                    }
+                    if layer_cyclic[layer] {
+                        let mut inner = 0u32;
+                        loop {
+                            let n0 = layer_active[layer].len();
+                            if n0 == 0 {
+                                break;
+                            }
+                            inner += 1;
+                            c_passes += 1;
+                            dbg_layer_passes[layer] += 1;
+                            if inner > program.max_settle {
+                                failed = true;
+                                break;
+                            }
+                            let snap_v = lane.sigs.clone();
+                            let snap_x = if program.four_state {
+                                lane.sigs_xz.clone()
+                            } else {
+                                Vec::new()
+                            };
+                            for idx in 0..n0 {
+                                let k = layer_active[layer][idx];
+                                active_blocks += 1;
+                                c_cyc += 1;
+                                dbg_layer_runs[layer] += 1;
+                                let rc = lane.run_block(k);
+                                if rc != ST_OK {
+                                    status = rc;
+                                    fault = lane.fault_pc;
+                                    break 'wave;
+                                }
+                            }
+                            // Delta pass: re-wake only blocks reading words
+                            // whose net value changed in this pass.
+                            for idx in 0..n0 {
+                                let b = layer_active[layer][idx] as usize;
+                                seen[b] = false;
+                            }
+                            layer_active[layer].clear();
+                            let pstride = program.sig_stride as usize;
+                            for w in 0..pstride {
+                                let changed = lane.sigs[w] != snap_v[w]
+                                    || (program.four_state && lane.sigs_xz[w] != snap_x[w]);
+                                if !changed || w + 1 >= program.word_readers_offs.len() {
+                                    continue;
+                                }
+                                let r0 = program.word_readers_offs[w] as usize;
+                                let r1 = program.word_readers_offs[w + 1] as usize;
+                                for &b in &program.word_readers[r0..r1] {
+                                    let bi = b as usize;
+                                    if seen[bi] {
+                                        continue;
+                                    }
+                                    seen[bi] = true;
+                                    let l = program.block_layer[bi] as usize;
+                                    if l < layer {
+                                        late = true;
+                                    }
+                                    layer_active[l].push(b);
+                                }
+                            }
+                            if layer_active[layer].is_empty() {
+                                break;
+                            }
+                        }
+                        if failed {
+                            break;
+                        }
+                        cursor = lane.dirty_list.len();
+                    } else {
+                        let n0 = layer_active[layer].len();
+                        for idx in 0..n0 {
+                            let k = layer_active[layer][idx];
                             active_blocks += 1;
-                            c_cyc += 1;
+                            c_acyc += 1;
+                            dbg_layer_runs[layer] += 1;
                             let rc = lane.run_block(k);
                             if rc != ST_OK {
                                 status = rc;
                                 fault = lane.fault_pc;
-                                break 'cycles;
+                                break 'wave;
                             }
                         }
-                        for w in 0..lane.dirty.len() {
-                            lane.dirty[w] |= lane.dirty_next[w];
-                            lane.dirty_next[w] = 0;
+                        while cursor < lane.dirty_list.len() {
+                            let pw = lane.dirty_list[cursor] as usize;
+                            cursor += 1;
+                            if pw + 1 >= program.word_readers_offs.len() {
+                                continue;
+                            }
+                            let r0 = program.word_readers_offs[pw] as usize;
+                            let r1 = program.word_readers_offs[pw + 1] as usize;
+                            for &b in &program.word_readers[r0..r1] {
+                                let bi = b as usize;
+                                if seen[bi] {
+                                    continue;
+                                }
+                                seen[bi] = true;
+                                let l = program.block_layer[bi] as usize;
+                                if l < layer {
+                                    late = true;
+                                }
+                                layer_active[l].push(b);
+                            }
                         }
-                        if !plane_changed(&lane, &inner_v, &inner_x) {
-                            break;
-                        }
-                        outer_changed = true;
                     }
-                    dbg_cyc_exec += lane.dbg_exec - exec_cyc_start;
                 }
-                if !outer_changed {
+                if failed {
+                    break;
+                }
+                if !late {
                     settled_ok = true;
-                    break 'wave;
+                    break;
                 }
             }
             settled = settled_ok;
             settle_it = round;
             lane.dirty.fill(0);
-            lane.dirty_next.fill(0);
+            lane.dirty_list.clear();
             if std::env::var_os("XEZIM_SETTLE_STATS").is_some() {
                 settle_actives.push(active_blocks);
                 dbg_acyc += c_acyc;
@@ -3393,7 +3496,9 @@ pub fn run_lane_with_commands(
             settle_iters.push(settle_it);
         }
         if !settled {
-            status = ST_SETTLE;
+            if status == ST_OK {
+                status = ST_SETTLE;
+            }
             break;
         }
         lane.settle_watch.clear();
@@ -3523,6 +3628,41 @@ pub fn run_lane_with_commands(
             dbg_cyc_exec as f64 / ncyc,
             dbg_all_exec as f64 / ncyc,
         );
+        if n_layers_dbg(&program) > 0 {
+            let per: Vec<String> = (0..dbg_layer_runs.len())
+                .filter(|&l| dbg_layer_runs[l] > 0)
+                .map(|l| {
+                    format!(
+                        "L{}:runs={}/passes={}",
+                        l,
+                        dbg_layer_runs[l] as f64 / settle_iters.len().max(1) as f64,
+                        dbg_layer_passes[l] as f64 / settle_iters.len().max(1) as f64
+                    )
+                })
+                .collect();
+            eprintln!("[layer-runs] {}", per.join(" "));
+        }
+        {
+            let total: u64 = lane.dbg_ops.iter().sum::<u64>().max(1);
+            let mut idx: Vec<usize> = (0..lane.dbg_ops.len()).collect();
+            idx.sort_by_key(|&i| std::cmp::Reverse(lane.dbg_ops[i]));
+            let top: Vec<String> = idx
+                .into_iter()
+                .take(18)
+                .filter(|&i| lane.dbg_ops[i] > 0)
+                .map(|i| {
+                    let name = crate::compiler::gpu::ir::Op::from_code(i as u32)
+                        .map(|o| format!("{o:?}"))
+                        .unwrap_or_else(|| format!("?{i}"));
+                    format!(
+                        "{name}:{:.1}({:.0}%)",
+                        lane.dbg_ops[i] as f64 / settle_iters.len().max(1) as f64,
+                        100.0 * lane.dbg_ops[i] as f64 / total as f64
+                    )
+                })
+                .collect();
+            eprintln!("[op-stats] {}", top.join(" "));
+        }
         eprintln!(
             "[nba-stats] entries_mean={:.1} words_mean={:.1} (over {} cycles)",
             lane.dbg_nba_entries as f64 / settle_iters.len().max(1) as f64,
