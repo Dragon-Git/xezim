@@ -202,14 +202,37 @@ pub(crate) fn block_reads_writes(
                     push_range(reads, f[0], f[1], f[1]);
                 }
             }
-            // Dynamic-index reads: no static range (the target plane value is
-            // fixed before settle), but the block must always run.
-            Some(Op::SigRangeDyn)
-            | Some(Op::ElemLoad)
-            | Some(Op::WElemLoad)
-            | Some(Op::NbaFromElem)
-            | Some(Op::WNbaFromElem) => {
-                dynamic_read = true;
+            // Dynamic-index reads: signal-backed element arrays cover the
+            // descriptor's whole signal range statically so the block wakes on
+            // any element write instead of running unconditionally. Packed-RAM
+            // targets have no plane words to watch and stay always-active.
+            Some(Op::SigRangeDyn) => {
+                let sw = width(f[1]);
+                push_range(reads, f[1], 0, sw.saturating_sub(1));
+            }
+            Some(Op::ElemLoad) | Some(Op::WElemLoad) => {
+                match elem_signal_range(program, f[0]) {
+                    Some((first, last)) => {
+                        for s in first..=last {
+                            let sw = width(s);
+                            push_range(reads, s, 0, sw.saturating_sub(1));
+                        }
+                    }
+                    None => dynamic_read = true,
+                }
+            }
+            Some(Op::NbaFromElem) | Some(Op::WNbaFromElem) => {
+                let swi = width(f[2]);
+                push_range(reads, f[2], 0, swi.saturating_sub(1));
+                match elem_signal_range(program, f[0]) {
+                    Some((first, last)) => {
+                        for s in first..=last {
+                            let sw = width(s);
+                            push_range(reads, s, 0, sw.saturating_sub(1));
+                        }
+                    }
+                    None => dynamic_read = true,
+                }
             }
             Some(Op::ElemStoreNbaFromSig) => {
                 let sw = width(f[2]);

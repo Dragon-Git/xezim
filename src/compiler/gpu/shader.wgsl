@@ -277,8 +277,24 @@ fn nba_mask_base(base: u32) -> u32 {
     let value_words = select(1u, P.reg_words, P.reg_words > 0u);
     return base + 1u + value_words;
 }
-fn sig_off(sig: u32) -> u32 { return sig_meta[sig * 2u]; }
-fn sig_w(sig: u32) -> u32 { return sig_meta[sig * 2u + 1u]; }
+// A signal operand is either a raw signal id (meta lookup) or a resolved
+// reference packed by the driver as tag|offset|words<<21, which removes the
+// dependent sig_meta load from the hot path.
+const SIGREF_TAG: u32 = 0x40000000u;
+const SIGREF_OFF_MASK: u32 = 0x1FFFFFu;
+fn sig_off(sig: u32) -> u32 {
+    if (sig & SIGREF_TAG) != 0u { return sig & SIGREF_OFF_MASK; }
+    return sig_meta[sig * 2u];
+}
+fn sig_w(sig: u32) -> u32 {
+    if (sig & SIGREF_TAG) != 0u { return (sig >> 21u) & 0x3Fu; }
+    return sig_meta[sig * 2u + 1u];
+}
+fn sig_ref(id: u32) -> u32 {
+    let off = sig_meta[id * 2u];
+    let w = sig_meta[id * 2u + 1u];
+    return SIGREF_TAG | off | (w << 21u);
+}
 fn w_off(r: u32) -> u32 { return r * P.reg_words; }
 fn failure_stride() -> u32 { return 1u + P.n_checks * 6u; }
 
@@ -296,20 +312,23 @@ fn sxget(i: u32) -> u32 {
     return SX[i];
 }
 fn sxset(i: u32, v: u32) {
-    if (four() != 0u && SX[i] != v) {
-        SX[i] = v;
-        mark_dirty(i);
+    if (four() != 0u) {
+        let oldx = SX[i];
+        if (oldx != v) {
+            snap_touch(i, S[i], oldx);
+            SX[i] = v;
+        }
     }
 }
 fn sset(i: u32, v: u32) {
     let old = S[i];
     if (old != v) {
-        note_write(i, old);
+        snap_touch(i, old, sxget(i));
         S[i] = v;
     }
 }
 // Combined dirty-word snapshot + sparse event record (see shader_mem.wgsl).
-fn note_write(idx: u32, old: u32) {
+fn snap_touch(idx: u32, oldv: u32, oldx: u32) {
     if (P.n_prune == 0u) { return; }
     let w = idx / 32u;
     let bit = 1u << (idx % 32u);
@@ -317,7 +336,10 @@ fn note_write(idx: u32, old: u32) {
     let touched = prune_dirty[lidx(sb)];
     if ((touched & bit) == 0u) {
         prune_dirty[lidx(sb)] = touched | bit;
-        settle_snap[lidx(idx)] = old;
+        settle_snap[lidx(idx)] = oldv;
+        if (four() != 0u) {
+            settle_snap[lidx(P.sig_stride + idx)] = oldx;
+        }
     }
     let cur = prune_dirty[lidx(w)];
     if ((cur & bit) == 0u) {
@@ -341,6 +363,9 @@ fn snap_net() -> u32 {
             let b = countTrailingZeros(bits);
             let idx = w * 32u + b;
             if (settle_snap[lidx(idx)] != S[idx]) { net = 1u; }
+            if (four() != 0u) {
+                if (settle_snap[lidx(P.sig_stride + idx)] != SX[idx]) { net = 1u; }
+            }
             bits = bits & (bits - 1u);
             if (bits == 0u) { break; }
         }
@@ -597,7 +622,7 @@ fn elem_eid(off: u32, idx: u32) -> u32 {
     if (idx < lo || idx > hi) {
         return 0xFFFFFFFFu;
     }
-    return first + (idx - lo);
+    return sig_ref(first + (idx - lo));
 }
 
 fn elem_mask(off: u32) -> u32 {
@@ -1232,6 +1257,8 @@ fn run_block(bi: u32) -> u32 {
     let len = blocks[base + 1u];
     var p: u32 = 0u;
     var guard: u32 = 0u;
+    var i0 = insns[start * 2u];
+    var i1 = insns[start * 2u + 1u];
     loop {
         if (p >= len) {
             break;
@@ -1241,9 +1268,17 @@ fn run_block(bi: u32) -> u32 {
             fault_pc = p;
             return ST_DIVERGED;
         }
-        let ip = (start + p) * 2u;
-        let i0 = insns[ip];
-        let i1 = insns[ip + 1u];
+        // Prefetch the next sequential instruction before the switch: its
+        // loads are independent of this instruction's stores, so they can be
+        // in flight while the current op executes (branch targets reload).
+        let nextp = p + 1u;
+        var n0 = vec4<u32>(0u);
+        var n1 = vec4<u32>(0u);
+        if (nextp < len) {
+            let nip = (start + nextp) * 2u;
+            n0 = insns[nip];
+            n1 = insns[nip + 1u];
+        }
         let op = i0.x;
         let f0 = i0.y;
         let f1 = i0.z;
@@ -1252,7 +1287,7 @@ fn run_block(bi: u32) -> u32 {
         let f4 = i1.y;
         let f5 = i1.z;
         let f6 = i1.w;
-        var np = p + 1u;
+        var np = nextp;
         switch op {
             case OP_HALT: {
                 return ST_OK;
@@ -2167,7 +2202,7 @@ fn run_block(bi: u32) -> u32 {
                 // f1 == 0xFFFFFFFF is a whole-value truthiness test.
                 var v: u32;
                 if (f1 == 0xFFFFFFFFu) {
-                    let words = sig_meta[f0 * 2u + 1u];
+                    let words = sig_w(f0);
                     let off = sig_off(f0);
                     v = 0u;
                     for (var word: u32 = 0u; word < words; word = word + 1u) {
@@ -2444,6 +2479,14 @@ fn run_block(bi: u32) -> u32 {
         if (overflow != 0u) {
             fault_pc = p;
             return ST_NBA_OVERFLOW;
+        }
+        if (np == nextp) {
+            i0 = n0;
+            i1 = n1;
+        } else {
+            let nip = (start + np) * 2u;
+            i0 = insns[nip];
+            i1 = insns[nip + 1u];
         }
         p = np;
     }
@@ -2812,7 +2855,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     prune_dirty[lidx(P.d_layer_len + l)] = 0u;
                 }
                 if (first) {
-                    for (var li: u32 = tables[P.t_layer_off]; li < tables[P.t_layer_off + acyc_end]; li = li + 1u) {
+                    for (var li: u32 = tables[P.t_layer_off]; li < tables[P.t_layer_off + P.max_comb_layer]; li = li + 1u) {
                         wf_push_block(tables[P.t_layer_blocks + li]);
                     }
                 }
@@ -2837,25 +2880,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                 }
                 if (status != ST_OK) { break; }
+                // Deliver events produced by the last acyclic layer (and by
+                // pre-settle writes) to the cycle layer's active list.
+                cursor = wf_drain_events(cursor);
                 var outer_net = snap_net();
                 if (has_cyc != 0u) {
-                    let clo = tables[P.t_layer_off + acyc_end];
-                    let chi = tables[P.t_layer_off + acyc_end + 1u];
+                    // Cycle members are event-driven like acyclic blocks: only
+                    // blocks whose read words went dirty run. Each pass reruns
+                    // the active list until the plane nets unchanged; wake-ups
+                    // produced by cycle writes are appended between passes.
                     var inner = 0u;
                     loop {
                         inner = inner + 1u;
                         if (inner > P.max_settle) { break; }
-                        for (var li: u32 = clo; li < chi; li = li + 1u) {
-                            let rc = run_block(tables[P.t_layer_blocks + li]);
-                            if (rc != ST_OK) {
-                                status = rc;
-                                fault = fault_pc;
-                                cycles = fault_cycle;
-                                break;
-                            }
+                        let rc = wf_run_layer(acyc_end);
+                        if (rc != ST_OK) {
+                            status = rc;
+                            fault = fault_pc;
+                            cycles = fault_cycle;
+                            break;
                         }
-                        if (status != ST_OK) { break; }
-                        if (snap_net() == 0u) { break; }
+                        let net = snap_net();
+                        cursor = wf_drain_events(cursor);
+                        if (net == 0u) { break; }
                         outer_net = 1u;
                     }
                     if (status != ST_OK) { break; }
@@ -2870,7 +2917,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // blocks on the next outer round. Replay from cursor 0.
             }
             // Only bitmaps and length counters need clearing (see shader_mem).
-            for (var w: u32 = 0u; w < 2u * P.dirty_words; w = w + 1u) {
+            for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
                 prune_dirty[lidx(w)] = 0u;
             }
             prune_dirty[lidx(P.d_dirty_len)] = 0u;

@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use xezim::compiler::gpu::{driver, refcpu, Design};
+use xezim::compiler::gpu::{commands::Command, driver, refcpu, Design};
 
 fn load_sources(
     args_file: &Path,
@@ -142,7 +142,7 @@ fn main() {
     );
     let program = &design.program;
     println!(
-        "program: {} blocks ({} clocked), {} insns, sig_stride={}, mem_stride={}, n_regs={}, reg_words={}, nba_cap={}",
+        "program: {} blocks ({} clocked), {} insns, sig_stride={}, mem_stride={}, n_regs={}, reg_words={}, nba_cap={}, four_state={}",
         program.blocks.len(),
         program.clocked_blocks().count(),
         program.insns.len(),
@@ -150,8 +150,12 @@ fn main() {
         program.mem_stride,
         program.num_regs,
         program.reg_words,
-        program.nba_cap
+        program.nba_cap,
+        program.four_state
     );
+    if let Ok(ai) = driver::adapter_info() {
+        println!("adapter: {:?}", ai);
+    }
     println!(
         "prune-tables: has_cycle={} layer_blocks={} max_layer={} reads={}",
         program.has_comb_cycle,
@@ -191,6 +195,61 @@ fn main() {
         }
     }
 
+    // The testbench releases the asynchronous reset at #8 on the CPU side;
+    // the GPU kernel models one clock period per cycle, so release it with a
+    // single scheduled poke (cycle index selected by XEZIM_RST_CYCLE, default 4).
+    let rst_cycle: u32 = std::env::var("XEZIM_RST_CYCLE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    let all_commands: Vec<Command> = design
+        .names
+        .iter()
+        .position(|n| n == "rst_sys_n" || n.ends_with(".rst_sys_n"))
+        .map(|sig| {
+            vec![Command::Poke {
+                cycle: rst_cycle,
+                signal: sig as u32,
+                word: 0,
+                value: 1,
+                mask: 1u32,
+            }]
+        })
+        .unwrap_or_default();
+    let commands_for = |cycles: u32| -> Vec<Command> {
+        all_commands
+            .iter()
+            .copied()
+            .filter(|c| c.cycle() < cycles)
+            .collect()
+    };
+
+    if std::env::var_os("XEZIM_CLK_DIAG").is_some() {
+        let mut sigs = std::collections::BTreeMap::new();
+        let mut edges = std::collections::BTreeMap::new();
+        let mut events = std::collections::BTreeMap::new();
+        for b in program.clocked_blocks().map(|(_, b)| b) {
+            *sigs.entry(b.clock_sig).or_insert(0usize) += 1;
+            *edges.entry(b.edge).or_insert(0usize) += 1;
+            *events.entry(b.event).or_insert(0usize) += 1;
+        }
+        println!(
+            "clk-diag: event_mode={} clock_sigs={:?} edges={:?} events={:?}",
+            program.event_mode(),
+            sigs,
+            edges,
+            events
+        );
+        for (sig, _) in sigs {
+            if let Some(name) = design.names.get(sig as usize) {
+                println!("  clock_sig {sig}: {name}");
+            }
+        }
+        for n in &design.notes {
+            println!("  note: {n}");
+        }
+    }
+
     // ---- device run to $finish --------------------------------------------
     // XEZIM_BENCH_CYCLES overrides the run length for quick experiments.
     // XEZIM_TP_ONLY skips the long device runs so throughput probes can be
@@ -212,7 +271,14 @@ fn main() {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(run_cycles);
-        let ref_run = refcpu::run_lane(program, &init, n);
+        let ref_cmds = commands_for(n);
+        let ref_run = refcpu::run_lane_with_commands(program, &init, n, &ref_cmds);
+        if std::env::var_os("XEZIM_XZ_DIAG").is_some() {
+            if let Some(xz) = &ref_run.signals_xz {
+                let nz = xz.iter().filter(|&&w| w != 0).count();
+                println!("refcpu xz diag: nonzero_words={nz} of {}", xz.len());
+            }
+        }
         let o = ref_run.outcome.expect("outcome");
         println!("refcpu {n} cycles: status={} fault_pc={}", o.status, o.fault_pc);
         if o.status != refcpu::ST_OK {
@@ -234,6 +300,11 @@ fn main() {
         }
         return;
     }
+    let wg: u32 = std::env::var("XEZIM_WORKGROUP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(driver::DEFAULT_WORKGROUP);
+    design.ensure_admitted().expect("admitted");
     let placement = if std::env::var_os("XEZIM_PLACEMENT").is_some() {
         driver::Placement::Private
     } else {
@@ -241,9 +312,17 @@ fn main() {
     };
     for rep in 0..3 {
         let t = Instant::now();
-        let (batch, _info) = design
-            .run_batch_with(&[init.clone()], 1, run_cycles, 500, placement)
-            .expect("gpu batch");
+        let (batch, _info) = driver::run_batch_with_commands_and_workgroup(
+            &design.program,
+            &[init.clone()],
+            1,
+            run_cycles,
+            500,
+            placement,
+            &commands_for(run_cycles),
+            wg,
+        )
+        .expect("gpu batch");
         let dt = t.elapsed();
         let o = &batch.lanes[0];
         stop_cycles = o.cycles;
@@ -261,8 +340,15 @@ fn main() {
 
     // ---- refcpu baseline ---------------------------------------------------
     let t = Instant::now();
-    let ref_run = refcpu::run_lane(program, &init, run_cycles);
+    let ref_cmds = commands_for(run_cycles);
+    let ref_run = refcpu::run_lane_with_commands(program, &init, run_cycles, &ref_cmds);
     let ref_time = t.elapsed();
+    if std::env::var_os("XEZIM_XZ_DIAG").is_some() {
+        if let Some(xz) = &ref_run.signals_xz {
+            let nz = xz.iter().filter(|&&w| w != 0).count();
+            println!("refcpu xz diag: nonzero_words={nz} of {}", xz.len());
+        }
+    }
     let ref_out = ref_run.outcome.expect("refcpu outcome");
     println!(
         "refcpu: status={} stop_cycle={} wall={:.3} s ({:.1} us/cycle)",
@@ -298,9 +384,17 @@ fn main() {
             vec![init.clone()]
         };
         let t = Instant::now();
-        let (batch, _info) = design
-            .run_batch_with(&inits, lanes, tp_cycles, 500, placement)
-            .expect("gpu batch");
+        let (batch, _info) = driver::run_batch_with_commands_and_workgroup(
+            &design.program,
+            &inits,
+            lanes,
+            tp_cycles,
+            500,
+            placement,
+            &commands_for(tp_cycles),
+            wg,
+        )
+        .expect("gpu batch");
         let dt = t.elapsed();
         let lane_cycles = lanes as f64 * tp_cycles as f64;
         let tm = &batch.timing;
@@ -352,10 +446,41 @@ fn main() {
     );
 
     // ---- final-state agreement ---------------------------------------------
-    let (batch, _info) = design
-        .run_batch_with(&[init], 1, run_cycles, 500, placement)
-        .expect("gpu batch");
+    let (batch, _info) = driver::run_batch_with_commands_and_workgroup(
+        &design.program,
+        &[init],
+        1,
+        run_cycles,
+        500,
+        placement,
+        &commands_for(run_cycles),
+        wg,
+    )
+    .expect("gpu batch");
     let gpu_words = batch.lane_signals(0).to_vec();
+    {
+        let mut ref_diff = 0usize;
+        for (i, &rv) in ref_run.signals.iter().enumerate() {
+            if gpu_words.get(i).copied().unwrap_or(0) != rv {
+                ref_diff += 1;
+            }
+        }
+        let mut xz_diff = 0usize;
+        if let Some(rx) = &ref_run.signals_xz {
+            let n = batch.sig_stride as usize;
+            if let Some(gx) = batch.signals_xz.as_ref().map(|all| &all[..n]) {
+                for (i, &rv) in rx.iter().enumerate() {
+                    if gx.get(i).copied().unwrap_or(0) != rv {
+                        xz_diff += 1;
+                    }
+                }
+            }
+        }
+        println!(
+            "gpu/refcpu final-state diff: value_words={ref_diff}/{} xz_words={xz_diff}",
+            ref_run.signals.len()
+        );
+    }
     let mut agree = 0usize;
     let mut diffs: Vec<(String, u32, u32)> = Vec::new();
     let mut skipped_x = 0usize;

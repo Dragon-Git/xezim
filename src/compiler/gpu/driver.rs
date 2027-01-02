@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use super::commands::{CheckFailure, Command};
 use super::ir::{
     Block, DEFAULT_MAX_LANES, HOST_BATCH_WORDS, INSN_WORDS, MAX_BATCH_CYCLES, NBA_CAP,
-    MAX_REGS, MAX_SIG_WORDS, MAX_SIGS, MAX_WIDTH, PRIVATE_NBA_WORDS, PRIVATE_SIG_WORDS,
+    MAX_REGS, MAX_SIG_WORDS, MAX_SIGS, MAX_WIDTH, Op, PRIVATE_NBA_WORDS, PRIVATE_SIG_WORDS,
     PRIVATE_WREG_WORDS, Program, RAM_PAGE_WORDS,
 };
 use super::Design;
@@ -139,7 +139,14 @@ fn mem_private_layout(program: &Program) -> MemPrivateLayout {
     // Designs that exceed the stack budget always stay on storage, so there is
     // no fixed design-size limit.
     let private_regs = u32::from(fits && std::env::var_os("XEZIM_PRIVATE_REGS").is_some());
-    let private_regs_words = if fits { program.num_regs } else { 1 };
+    // Shrink the private register array to one word whenever the private path
+    // is disabled: the shader still references R under a runtime guard, so a
+    // full-size array would reserve a dead per-thread stack image.
+    let private_regs_words = if private_regs != 0 {
+        program.num_regs
+    } else {
+        1
+    };
     MemPrivateLayout {
         oldw_words,
         private_regs_words,
@@ -483,6 +490,72 @@ impl Placement {
     }
 }
 
+/// Signal-id instruction fields resolved to packed (offset, words) references
+/// for the GPU kernels; raw ids remain valid for meta lookups, so only these
+/// hot opcodes are rewritten. Element descriptors and block/command records
+/// keep raw ids and are resolved through the meta fallback (elem_ref converts).
+fn signal_ref(program: &Program, raw: u32) -> u32 {
+    if let Some(meta) = program.signals.get(raw as usize) {
+        if meta.offset < (1 << 21) && meta.words < 64 {
+            return 0x4000_0000u32 | meta.offset | (meta.words << 21);
+        }
+    }
+    raw
+}
+
+fn resolve_insn_signal_fields(program: &Program) -> Vec<u32> {
+    use Op::*;
+    let map: &[(u32, &[u8])] = &[
+        (LoadSig.code(), &[1]),
+        (SigBit.code(), &[1]),
+        (SigRange.code(), &[1]),
+        (Store.code(), &[0]),
+        (StoreNba.code(), &[0]),
+        (ConstStoreNba.code(), &[0]),
+        (RangeStore.code(), &[0]),
+        (RangeStoreNba.code(), &[0]),
+        (BrSigFalse.code(), &[0]),
+        (WLoadSig.code(), &[1]),
+        (WSigRange.code(), &[1]),
+        (WStore.code(), &[0]),
+        (WStoreNba.code(), &[0]),
+        (WRangeStore.code(), &[0]),
+        (WRangeStoreNba.code(), &[0]),
+        (SigRangeDyn.code(), &[1]),
+        (BitStoreDyn.code(), &[0]),
+        (RangeStoreDyn.code(), &[0]),
+        (RangeStoreNbaDyn.code(), &[0]),
+        (ElemStoreNbaFromSig.code(), &[2]),
+        (NbaFromElem.code(), &[1, 2]),
+        (RangeFillW.code(), &[0]),
+        (RangeFillNbaW.code(), &[0]),
+        (RangeStoreW.code(), &[0]),
+        (RangeStoreNbaW.code(), &[0]),
+        (WNbaFromElem.code(), &[1, 2]),
+        (SigBitWide.code(), &[1]),
+        (SigRangeWide.code(), &[1]),
+        (ConstLoadSig.code(), &[3]),
+        (ConstStore.code(), &[2]),
+        (SigStore.code(), &[1, 2]),
+        (LoadSigBrNz.code(), &[1]),
+        (LoadSig2.code(), &[1, 3]),
+    ];
+    let mut words = program.insn_words();
+    for chunk in words.chunks_mut(INSN_WORDS) {
+        let op = chunk[0];
+        for &(code, fields) in map {
+            if code == op {
+                for &fi in fields {
+                    let at = 1 + fi as usize;
+                    chunk[at] = signal_ref(program, chunk[at]);
+                }
+                break;
+            }
+        }
+    }
+    words
+}
+
 pub fn run_batch(
     program: &Program,
     init: &[Vec<u32>],
@@ -811,7 +884,7 @@ pub fn run_batch_with_commands_and_workgroup(
         }
     }
 
-    let insns = program.insn_words();
+    let insns = resolve_insn_signal_fields(program);
     let blocks = program.block_words();
     let mem_stride = program.mem_stride;
     let mut meta_words: Vec<u32> = Vec::with_capacity(n_sigs as usize * 2);
@@ -1120,6 +1193,11 @@ pub fn run_batch_with_commands_and_workgroup(
         }
     }
 
+    let dummy_mask_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("xezim-mask-dummy"),
+        contents: bytemuck::cast_slice(&[0u32]),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    });
     let sig_buf = g
         .device
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1272,11 +1350,6 @@ pub fn run_batch_with_commands_and_workgroup(
 
     // Unknown-mask plane buffers. On the two-state path all four bindings share
     // this one-word zero dummy; the kernel must not index a mask array then.
-    let dummy_mask_buf = g.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("xezim-mask-dummy"),
-        contents: bytemuck::cast_slice(&[0u32]),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-    });
     let sig_xz_buf = if program.four_state {
         if sig_xz_image.is_empty() {
             g.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1365,10 +1438,13 @@ pub fn run_batch_with_commands_and_workgroup(
     // Per-lane settle snapshot plane (Memory kernel). One word per signal
     // image word per lane; contents are written at the top of every settle
     // pass, so zero initialization is fine.
+    // Four-state programs keep a second shadow plane for the X/Z mask at
+    // offset `sig_stride` so net-change convergence covers mask-only edits.
+    let settle_planes: u64 = if program.four_state { 2 } else { 1 };
     let settle_buf = if placement == Placement::Memory {
         g.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("xezim-settle-shadow"),
-            size: (lanes as u64 * sig_stride as u64 * 4).max(4),
+            size: (lanes as u64 * sig_stride as u64 * settle_planes * 4).max(4),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
@@ -1617,7 +1693,6 @@ pub fn run_batch_with_commands_and_workgroup(
             n_prune: u32::from(
                 !program.layer_blocks.is_empty()
                     && !program.settle_order.is_empty()
-                    && !program.four_state
                     && std::env::var_os("XEZIM_NO_PRUNE").is_none()
                     && std::env::var_os("XEZIM_NO_TOPO").is_none(),
             ),

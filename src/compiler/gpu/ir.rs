@@ -722,6 +722,9 @@ impl Program {
             if b.event != 0 {
                 return true;
             }
+            if b.edge == 0 {
+                continue;
+            }
             let key = (b.clock_sig, b.edge);
             if !clocks.contains(&key) {
                 clocks.push(key);

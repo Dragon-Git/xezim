@@ -1317,6 +1317,52 @@ impl Simulator {
         // instruction must be shifted by the words already contributed by
         // earlier blocks.
         let mut const_off = 0u32;
+        // Free-running testbench clock generators: when every clocked block is
+        // driven by the same generated clock signal, one device cycle models
+        // one clock period (the generator toggles once per period on the CPU
+        // side). Clear edge/reset events so the kernel evaluates all clocked
+        // blocks every cycle; otherwise an event-mode program waits forever
+        // for an edge on a signal the device never toggles.
+        {
+            let clocked: Vec<&Pending> = pending
+                .iter()
+                .filter(|p| p.kind == BlockKind::Clocked)
+                .collect();
+            if !clocked.is_empty() {
+                let clock_sigs: Vec<u32> = clocked.iter().map(|p| p.clock_sig).collect();
+                // External/combinational clock domains: at least one clock is
+                // an undriven testbench input, and no clock signal is produced
+                // by a sequential block (an internally divided clock). Such
+                // clocks toggle once per clock period on the CPU side (through
+                // any combinational gating/alias network), so one device cycle
+                // models one clock period and every clocked block runs each
+                // cycle instead of waiting for an edge the device never drives.
+                let has_external = clock_sigs.iter().any(|&s| {
+                    s != u32::MAX && !pending.iter().any(|p| p.writes.contains(&s))
+                });
+                let no_sequential_clock = clock_sigs
+                    .iter()
+                    .all(|&s| {
+                        s != u32::MAX
+                            && !pending
+                                .iter()
+                                .any(|p| p.kind == BlockKind::Clocked && p.writes.contains(&s))
+                    });
+                if has_external && no_sequential_clock {
+                    for p in pending.iter_mut() {
+                        if p.kind == BlockKind::Clocked {
+                            p.edge = 0;
+                            p.event = 0;
+                        }
+                    }
+                    notes.push(
+                        "external combinational clock domain(s): one device cycle per clock period"
+                            .into(),
+                    );
+                }
+            }
+        }
+
         let mut jump_off = 0u32;
         let mut elem_off = 0u32;
         for p in &pending {
@@ -1388,6 +1434,29 @@ impl Simulator {
         // two-state path leaves both mask planes empty so no unknown buffer is
         // allocated, bound, or read back by the Phase 1 driver.
         let four_state = pending.iter().any(|p| p.four_state);
+        if four_state && std::env::var_os("XEZIM_ADMIT_DIAG").is_some() {
+            let n4 = pending.iter().filter(|p| p.four_state).count();
+            eprintln!("[admit-diag] four_state blocks={n4}");
+            for p in pending.iter().filter(|p| p.four_state).take(12) {
+                let bad: Vec<String> = {
+                    let mut v: Vec<String> = p
+                        .reads
+                        .iter()
+                        .filter(|sig| {
+                            self.signal_table
+                                .get(**sig as usize)
+                                .is_none_or(|x| x.has_xz())
+                        })
+                        .take(4)
+                        .map(|sig| self.name_for_id(*sig as usize).to_string())
+                        .collect();
+                    v.sort();
+                    v.dedup();
+                    v
+                };
+                eprintln!("[admit-diag]   block {} x/sigs={:?}", p.label, bad);
+            }
+        }
         let mut sig_xz_init: Vec<u32> = Vec::new();
         if four_state {
             for (i, meta) in signals.iter().enumerate() {

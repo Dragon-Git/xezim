@@ -233,6 +233,12 @@ struct Lane<'a> {
     prune: bool,
     /// Any net plane change since the current wavefront round started.
     round_changed: bool,
+    /// Cumulative NBA entries / value+mask words committed (diagnostics).
+    dbg_nba_entries: u64,
+    dbg_nba_words: u64,
+    dbg_block_runs: u64,
+    dbg_insns: u64,
+    dbg_exec: u64,
 }
 
 impl<'a> Lane<'a> {
@@ -577,6 +583,8 @@ impl<'a> Lane<'a> {
     }
 
     fn run_block(&mut self, bi: u32) -> u32 {
+        self.dbg_block_runs += 1;
+        self.dbg_insns += self.p.blocks[bi as usize].len as u64;
         if std::env::var_os("XEZIM_REF_DIAG").is_some() {
             eprintln!("[ref-diag] run_block bi={bi}");
         }
@@ -601,6 +609,7 @@ impl<'a> Lane<'a> {
                 }
                 return ST_DIVERGED;
             }
+            self.dbg_exec += 1;
             let insn = self.p.insns[(b.start + pc) as usize];
             let f = insn.f;
             if std::env::var_os("XEZIM_REF_TRACE").is_some() {
@@ -2809,8 +2818,17 @@ impl<'a> Lane<'a> {
         let mask_base = self.nba_mask_base();
         // Snapshot: the commit loop calls mark_dirty, which needs &mut self.
         let nba_snapshot = self.nba.clone();
+        let mut n_ent = 0u64;
+        let mut n_w = 0u64;
         for entry in nba_snapshot.chunks(stride) {
             let sig = entry[0];
+            n_ent += 1;
+            if sig & ELEM_PACKED_FLAG != 0 {
+                let seg = ((sig & !ELEM_PACKED_FLAG) >> PACKED_SEG_SHIFT) & (MEM_MAX_SEGS - 1);
+                n_w += self.seg_words(seg) as u64;
+            } else {
+                n_w += self.p.signals[sig as usize].words as u64;
+            }
             if sig & ELEM_PACKED_FLAG != 0 {
                 let seg = ((sig & !ELEM_PACKED_FLAG) >> PACKED_SEG_SHIFT) & (MEM_MAX_SEGS - 1);
                 let slot = sig & PACKED_SLOT_MASK;
@@ -2861,6 +2879,12 @@ impl<'a> Lane<'a> {
                 let sig = xentry[0];
                 if sig & ELEM_PACKED_FLAG != 0 {
                     let seg = ((sig & !ELEM_PACKED_FLAG) >> PACKED_SEG_SHIFT) & (MEM_MAX_SEGS - 1);
+                    n_w += self.seg_words(seg) as u64;
+                } else {
+                    n_w += self.p.signals[sig as usize].words as u64;
+                }
+                if sig & ELEM_PACKED_FLAG != 0 {
+                    let seg = ((sig & !ELEM_PACKED_FLAG) >> PACKED_SEG_SHIFT) & (MEM_MAX_SEGS - 1);
                     let slot = sig & PACKED_SLOT_MASK;
                     let mw = self.seg_words(seg);
                     let base = self.mem_cell_packed(seg, slot);
@@ -2904,6 +2928,8 @@ impl<'a> Lane<'a> {
             }
         }
         self.nba_xz.clear();
+        self.dbg_nba_entries += n_ent;
+        self.dbg_nba_words += n_w;
     }
 }
 
@@ -3024,6 +3050,11 @@ pub fn run_lane_with_commands(
         dirty_next: vec![0u32; dirty_words],
         prune,
         round_changed: false,
+        dbg_nba_entries: 0,
+        dbg_nba_words: 0,
+        dbg_block_runs: 0,
+        dbg_insns: 0,
+        dbg_exec: 0,
     };
     let n_clocked = program.clocked_blocks().count() as u32;
     // One-pass settle: comb blocks in topological (layer, block-id) order so
@@ -3043,6 +3074,13 @@ pub fn run_lane_with_commands(
     // Per-cycle wavefront activations (blocks actually executed); only
     // collected when pruning is on.
     let mut settle_actives: Vec<u64> = Vec::new();
+    let mut dbg_acyc = 0u64;
+    let mut dbg_cyc = 0u64;
+    let mut dbg_passes = 0u64;
+    let mut dbg_rounds = 0u64;
+    let mut dbg_clk_exec = 0u64;
+    let mut dbg_cyc_exec = 0u64;
+    let mut dbg_all_exec = 0u64;
     let event_mode = program.event_mode();
     let edge_plane = edge_plane_words(program);
     let mut edge_state = vec![0u32; program.edge_state_words() as usize];
@@ -3086,6 +3124,8 @@ pub fn run_lane_with_commands(
         lane.nba.clear();
         lane.nba_xz.clear();
         lane.overflow = false;
+        let exec_cycle_start = lane.dbg_exec;
+        let exec_clk_start = lane.dbg_exec;
         for k in 0..n_clocked {
             if event_mode {
                 let block = &program.blocks[k as usize];
@@ -3154,9 +3194,14 @@ pub fn run_lane_with_commands(
             fault = lane.fault_pc;
             break 'cycles;
         }
+        dbg_clk_exec += lane.dbg_exec - exec_clk_start;
         let mut settled = false;
         let mut settle_it = 0u32;
         let mut active_blocks = 0u64;
+        let mut c_acyc = 0u64;
+        let mut c_cyc = 0u64;
+        let mut c_passes = 0u64;
+        let mut c_rounds = 0u64;
         // The packed time-zero image carries CPU-side values for registers
         // only; comb outputs stay unmaterialized (0) until first evaluated.
         // The legacy full-block settle rebuilt them on the first pass; the
@@ -3195,6 +3240,7 @@ pub fn run_lane_with_commands(
             };
             'wave: loop {
                 round += 1;
+                c_rounds += 1;
                 if round > program.max_settle {
                     break 'wave;
                 }
@@ -3228,6 +3274,7 @@ pub fn run_lane_with_commands(
                             continue;
                         }
                         active_blocks += 1;
+                        c_acyc += 1;
                         let rc = lane.run_block(k);
                         if rc != ST_OK {
                             status = rc;
@@ -3244,11 +3291,13 @@ pub fn run_lane_with_commands(
                 }
                 let mut outer_changed = plane_changed(&lane, &outer_v, &outer_x);
                 if has_cyc {
+                    let exec_cyc_start = lane.dbg_exec;
                     let lo = program.layer_block_offs[acyc_end as usize] as usize;
                     let hi = program.layer_block_offs[acyc_end as usize + 1] as usize;
                     let mut inner = 0u32;
                     loop {
                         inner += 1;
+                        c_passes += 1;
                         if inner > program.max_settle {
                             break 'wave;
                         }
@@ -3260,6 +3309,7 @@ pub fn run_lane_with_commands(
                         };
                         for &k in &program.layer_blocks[lo..hi] {
                             active_blocks += 1;
+                            c_cyc += 1;
                             let rc = lane.run_block(k);
                             if rc != ST_OK {
                                 status = rc;
@@ -3276,6 +3326,7 @@ pub fn run_lane_with_commands(
                         }
                         outer_changed = true;
                     }
+                    dbg_cyc_exec += lane.dbg_exec - exec_cyc_start;
                 }
                 if !outer_changed {
                     settled_ok = true;
@@ -3288,6 +3339,11 @@ pub fn run_lane_with_commands(
             lane.dirty_next.fill(0);
             if std::env::var_os("XEZIM_SETTLE_STATS").is_some() {
                 settle_actives.push(active_blocks);
+                dbg_acyc += c_acyc;
+                dbg_cyc += c_cyc;
+                dbg_passes += c_passes;
+                dbg_rounds += c_rounds;
+                dbg_all_exec += lane.dbg_exec - exec_cycle_start;
             }
         } else {
             // Snapshot of the signal plane taken at the top of each settle pass:
@@ -3410,7 +3466,7 @@ pub fn run_lane_with_commands(
         let n_comb = program.blocks.len() as u64 - n_clocked as u64;
         let active_sum: u64 = settle_actives.iter().sum();
         eprintln!(
-            "[settle-stats] cycles={} mean={:.3} max={} topo={} hist={:?} prune={} n_comb={} active_mean={:.1} active_ratio={:.3}",
+            "[settle-stats] cycles={} mean={:.3} max={} topo={} hist={:?} prune={} n_comb={} active_mean={:.1} active_ratio={:.3} acyc_mean={:.1} cyc_mean={:.1} passes_mean={:.2} rounds_mean={:.2}",
             settle_iters.len(),
             sum as f64 / settle_iters.len() as f64,
             *settle_iters.iter().max().unwrap_or(&0),
@@ -3423,7 +3479,55 @@ pub fn run_lane_with_commands(
                 0.0
             } else {
                 (active_sum as f64 / settle_actives.len() as f64) / n_comb as f64
+            },
+            dbg_acyc as f64 / settle_iters.len().max(1) as f64,
+            dbg_cyc as f64 / settle_iters.len().max(1) as f64,
+            dbg_passes as f64 / settle_iters.len().max(1) as f64,
+            dbg_rounds as f64 / settle_iters.len().max(1) as f64,
+        );
+        let n_cyc_static: u64 = {
+            let mut tot = 0u64;
+            for (bi, b) in program.blocks.iter().enumerate() {
+                if (program.cycle_member_bits.get(bi / 32).copied().unwrap_or(0) >> (bi % 32)) & 1 != 0 {
+                    tot += b.len as u64;
+                }
             }
+            tot
+        };
+        let n_clk_static: u64 = program
+            .blocks
+            .iter()
+            .take(n_clocked as usize)
+            .map(|b| b.len as u64)
+            .sum();
+        let n_cyc_blocks: u64 = program
+            .cycle_member_bits
+            .iter()
+            .map(|w| w.count_ones() as u64)
+            .sum();
+        eprintln!(
+            "[work-stats] blocks_mean={:.1} insns_mean={:.1} clocked_static={} insns ({} blocks) cyc_static={} insns ({} blocks) total_static={}",
+            lane.dbg_block_runs as f64 / settle_iters.len().max(1) as f64,
+            lane.dbg_insns as f64 / settle_iters.len().max(1) as f64,
+            n_clk_static,
+            n_clocked,
+            n_cyc_static,
+            n_cyc_blocks,
+            program.insns.len(),
+        );
+        let ncyc = settle_iters.len().max(1) as f64;
+        eprintln!(
+            "[dyn-stats] clk_exec={:.1} ac_exec={:.1} cyc_exec={:.1} total_exec={:.1} per_cycle",
+            dbg_clk_exec as f64 / ncyc,
+            dbg_all_exec.saturating_sub(dbg_clk_exec).saturating_sub(dbg_cyc_exec) as f64 / ncyc,
+            dbg_cyc_exec as f64 / ncyc,
+            dbg_all_exec as f64 / ncyc,
+        );
+        eprintln!(
+            "[nba-stats] entries_mean={:.1} words_mean={:.1} (over {} cycles)",
+            lane.dbg_nba_entries as f64 / settle_iters.len().max(1) as f64,
+            lane.dbg_nba_words as f64 / settle_iters.len().max(1) as f64,
+            settle_iters.len()
         );
     }
     RefRun {

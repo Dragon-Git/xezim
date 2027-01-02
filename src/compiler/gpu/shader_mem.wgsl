@@ -255,8 +255,8 @@ var<private> overflow: u32;
 var<private> ram_over: u32;
 var<private> fault_pc: u32;
 var<private> fail_n: u32;
-var<private> oldw: array<u32, MAX_WREG_WORDS>;
-var<private> oldx: array<u32, MAX_WREG_WORDS>;
+var<private> wf_in_settle: u32 = 0u;
+
 // Narrow register window staged in thread-private storage when the design
 // fits the private stack budget; the driver specializes the array length to
 // `program.num_regs` and clears `P.private_regs` for larger designs so they
@@ -271,8 +271,24 @@ fn nba_mask_base(base: u32) -> u32 {
     let value_words = select(1u, P.reg_words, P.reg_words > 0u);
     return base + 1u + value_words;
 }
-fn sig_off(sig: u32) -> u32 { return sig_meta[sig * 2u]; }
-fn sig_w(sig: u32) -> u32 { return sig_meta[sig * 2u + 1u]; }
+// A signal operand is either a raw signal id (meta lookup) or a resolved
+// reference packed by the driver as tag|offset|words<<21, which removes the
+// dependent sig_meta load from the hot path.
+const SIGREF_TAG: u32 = 0x40000000u;
+const SIGREF_OFF_MASK: u32 = 0x1FFFFFu;
+fn sig_off(sig: u32) -> u32 {
+    if (sig & SIGREF_TAG) != 0u { return sig & SIGREF_OFF_MASK; }
+    return sig_meta[sig * 2u];
+}
+fn sig_w(sig: u32) -> u32 {
+    if (sig & SIGREF_TAG) != 0u { return (sig >> 21u) & 0x3Fu; }
+    return sig_meta[sig * 2u + 1u];
+}
+fn sig_ref(id: u32) -> u32 {
+    let off = sig_meta[id * 2u];
+    let w = sig_meta[id * 2u + 1u];
+    return SIGREF_TAG | off | (w << 21u);
+}
 fn w_off(r: u32) -> u32 { return r * P.reg_words; }
 fn failure_stride() -> u32 { return 1u + P.n_checks * 6u; }
 
@@ -319,30 +335,70 @@ fn sget(i: u32) -> u32 {
 }
 fn sset(i: u32, v: u32) {
     let old = sigs[lidx(i)];
-    if (old != v) {
-        note_write(i, old);
+    if (four() != 0u) {
+        let oldx = sigs_xz[lidx(i)];
+        if (old != v) {
+            snap_touch(i, old, oldx);
+            sigs[lidx(i)] = v;
+        }
+    } else if (old != v) {
+        snap_touch(i, old, 0u);
         sigs[lidx(i)] = v;
     }
 }
-// Combined dirty-word snapshot + sparse event record. The first value change
-// of a plane word within the current settle pass saves its pre-pass value into
-// settle_shadow and marks it in the touched bitmap; the word is also appended
-// once to the sparse dirty-word list for event dispatch. Both bitmaps share
-// the same (word, bit) address, so one call handles both with one base calc.
-fn note_write(idx: u32, old: u32) {
+fn sset_old(i: u32, old: u32, v: u32) {
+    if (old != v) {
+        snap_touch(i, old, sxget(i));
+        sigs[lidx(i)] = v;
+    }
+}
+// Update value and X/Z mask of one signal word from known old values.
+fn sset_pair_old(i: u32, ov: u32, ox: u32, nv: u32, nx: u32) {
+    if (four() != 0u) {
+        if (ov != nv || ox != nx) {
+            snap_touch(i, ov, ox);
+            sigs[lidx(i)] = nv;
+            if (ox != nx) { sigs_xz[lidx(i)] = nx; }
+            changed = 1u;
+        }
+    } else if (ov != nv) {
+        snap_touch(i, ov, 0u);
+        sigs[lidx(i)] = nv;
+        changed = 1u;
+    }
+}
+fn sset_pair(i: u32, nv: u32, nx: u32) {
+    let ov = sigs[lidx(i)];
+    if (four() != 0u) {
+        let ox = sigs_xz[lidx(i)];
+        sset_pair_old(i, ov, ox, nv, nx);
+    } else {
+        sset_pair_old(i, ov, 0u, nv, 0u);
+    }
+}
+// Combined dirty-word snapshot + sparse event record. During settle (when
+// wf_in_settle != 0) the first change of a plane word saves its pre-pass value
+// and X/Z mask into settle_shadow and marks it in the touched bitmap; the word
+// is also appended once to the sparse dirty-word list for event dispatch.
+fn snap_touch(idx: u32, oldv: u32, oldx: u32) {
     if (P.n_prune == 0u) { return; }
     let w = idx / 32u;
     let bit = 1u << (idx % 32u);
     let sb = 2u * P.dirty_words + w;
+    // Issue the three bitmap reads together: their addresses do not depend on
+    // each other, so one memory round-trip replaces three chained ones.
     let touched = prune_dirty[lidx(sb)];
-    if ((touched & bit) == 0u) {
-        prune_dirty[lidx(sb)] = touched | bit;
-        settle_shadow[lidx(idx)] = old;
-    }
     let cur = prune_dirty[lidx(w)];
+    let len = prune_dirty[lidx(P.d_dirty_len)];
+    if (wf_in_settle != 0u && (touched & bit) == 0u) {
+        prune_dirty[lidx(sb)] = touched | bit;
+        settle_shadow[lidx(idx)] = oldv;
+        if (four() != 0u) {
+            settle_shadow[lidx(P.sig_stride + idx)] = oldx;
+        }
+    }
     if ((cur & bit) == 0u) {
         prune_dirty[lidx(w)] = cur | bit;
-        let len = prune_dirty[lidx(P.d_dirty_len)];
         if (len < P.sig_stride) {
             prune_dirty[lidx(P.d_dirty_list + len)] = idx;
             prune_dirty[lidx(P.d_dirty_len)] = len + 1u;
@@ -350,40 +406,47 @@ fn note_write(idx: u32, old: u32) {
     }
     round_changed = 1u;
 }
-fn snap_net() -> u32 {
+fn snap_bits(w: u32, bits: u32) -> u32 {
+    if (bits == 0u) { return 0u; }
+    prune_dirty[lidx(2u * P.dirty_words + w)] = 0u;
     var net = 0u;
-    for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
-        let sb = 2u * P.dirty_words + w;
-        var bits = prune_dirty[lidx(sb)];
-        if (bits == 0u) { continue; }
-        prune_dirty[lidx(sb)] = 0u;
-        loop {
-            let b = countTrailingZeros(bits);
-            let idx = w * 32u + b;
-            if (settle_shadow[lidx(idx)] != sigs[lidx(idx)]) { net = 1u; }
-            bits = bits & (bits - 1u);
-            if (bits == 0u) { break; }
+    var b = bits;
+    loop {
+        let tz = countTrailingZeros(b);
+        let idx = w * 32u + tz;
+        if (settle_shadow[lidx(idx)] != sigs[lidx(idx)]) { net = 1u; }
+        if (four() != 0u) {
+            if (settle_shadow[lidx(P.sig_stride + idx)] != sigs_xz[lidx(idx)]) { net = 1u; }
         }
+        b = b & (b - 1u);
+        if (b == 0u) { break; }
     }
     return net;
 }
-fn mark_dirty(idx: u32) {
-    if (P.n_prune != 0u) {
-        let w = idx / 32u;
-        let bit = 1u << (idx % 32u);
-        let cur = prune_dirty[lidx(w)];
-        if ((cur & bit) == 0u) {
-            prune_dirty[lidx(w)] = cur | bit;
-            // Sparse dirty-word list: each plane word is appended once (as its
-            // plane-word index), so event dispatch visits only changed words.
-            let len = prune_dirty[lidx(P.d_dirty_len)];
-            if (len < P.sig_stride) {
-                prune_dirty[lidx(P.d_dirty_list + len)] = idx;
-                prune_dirty[lidx(P.d_dirty_len)] = len + 1u;
-            }
-        }
-        round_changed = 1u;
+fn snap_net() -> u32 {
+    var net = 0u;
+    let sb = 2u * P.dirty_words;
+    let n = P.dirty_words;
+    var w = 0u;
+    loop {
+        if (w + 4u > n) { break; }
+        let b0 = prune_dirty[lidx(sb + w)];
+        let b1 = prune_dirty[lidx(sb + w + 1u)];
+        let b2 = prune_dirty[lidx(sb + w + 2u)];
+        let b3 = prune_dirty[lidx(sb + w + 3u)];
+        net = net
+            | snap_bits(w, b0)
+            | snap_bits(w + 1u, b1)
+            | snap_bits(w + 2u, b2)
+            | snap_bits(w + 3u, b3);
+        w = w + 4u;
     }
+    loop {
+        if (w >= n) { break; }
+        net = net | snap_bits(w, prune_dirty[lidx(sb + w)]);
+        w = w + 1u;
+    }
+    return net;
 }
 fn rget(i: u32) -> u32 {
     if (P.private_regs != 0u) { return R[i]; }
@@ -429,9 +492,11 @@ fn sxget(i: u32) -> u32 {
 }
 fn sxset(i: u32, v: u32) {
     if (four() != 0u) {
-        if (sigs_xz[lidx(i)] != v) {
+        let oldx = sigs_xz[lidx(i)];
+        let oldv = sigs[lidx(i)];
+        if (oldx != v) {
+            snap_touch(i, oldv, oldx);
             sigs_xz[lidx(i)] = v;
-            mark_dirty(i);
         }
     }
 }
@@ -631,8 +696,10 @@ fn t3(c: u32, x: u32) -> u32 {
 fn store_sig(sig: u32, val: u32, mask: u32) {
     let idx = sig_off(sig);
     let nv = val & mask;
-    if (sget(idx) != nv) {
-        sset(idx, nv);
+    let old = sigs[lidx(idx)];
+    if (old != nv) {
+        snap_touch(idx, old, sxget(idx));
+        sigs[lidx(idx)] = nv;
         changed = 1u;
     }
 }
@@ -642,9 +709,24 @@ fn store_sig_xz(sig: u32, xval: u32, mask: u32) {
     let live = sxget(idx);
     let nv = (live & ~mask) | (xval & mask);
     if (nv != live) {
-        sxset(idx, nv);
+        snap_touch(idx, sget(idx), live);
+        sigs_xz[lidx(idx)] = nv;
         changed = 1u;
     }
+}
+
+// Combined value + X/Z store from one pair of loads and one dirty touch.
+fn store_sig_pair(sig: u32, val: u32, xval: u32, mask: u32) {
+    let idx = sig_off(sig);
+    let nv = val & mask;
+    let nx = xval & mask;
+    let ov = sigs[lidx(idx)];
+    if (four() == 0u) {
+        sset_pair_old(idx, ov, 0u, nv, 0u);
+        return;
+    }
+    let ox = sigs_xz[lidx(idx)];
+    sset_pair_old(idx, ov, ox, nv, nx);
 }
 
 fn mem_count(seg: u32) -> u32 {
@@ -744,7 +826,7 @@ fn elem_ref(off: u32, idx: u32) -> ElemRef {
     }
     let slot = idx - lo;
     if (first & PACKED_FLAG) == 0u {
-        return ElemRef(1u, 0u, first + slot, 0u, slot);
+        return ElemRef(1u, 0u, sig_ref(first + slot), 0u, slot);
     }
     let seg = first & ~PACKED_FLAG;
     if slot >= mem_count(seg) {
@@ -979,59 +1061,71 @@ fn commit_nba() {
             continue;
         }
         let off = sig_off(sig);
-        if (P.reg_words > 0u) {
-            let sw = sig_w(sig);
-            for (var word: u32 = 0u; word < sw; word = word + 1u) {
-                let live = sget(off + word);
-                let pending = nget(base + 1u + word);
-                let mask = nget(nba_mask_base(base) + word);
-                sset(off + word, (live & ~mask) | (pending & mask));
+        if (four() == 0u) {
+            if (P.reg_words > 0u) {
+                let sw = sig_w(sig);
+                for (var word: u32 = 0u; word < sw; word = word + 1u) {
+                    let live = sget(off + word);
+                    let pending = nget(base + 1u + word);
+                    let mask = nget(nba_mask_base(base) + word);
+                    sset_old(off + word, live, (live & ~mask) | (pending & mask));
+                }
+            } else {
+                let live = sget(off);
+                let pending = nget(base + 1u);
+                let mask = nget(nba_mask_base(base));
+                sset_old(off, live, (live & ~mask) | (pending & mask));
             }
         } else {
-            let live = sget(off);
-            let pending = nget(base + 1u);
-            let mask = nget(nba_mask_base(base));
-            sset(off, (live & ~mask) | (pending & mask));
+            // Four-state: merge value and X/Z commits per word so each word
+            // takes one pair load/store and one dirty-touch call.
+            if (P.reg_words > 0u) {
+                let sw = sig_w(sig);
+                for (var word: u32 = 0u; word < sw; word = word + 1u) {
+                    let idx = off + word;
+                    let live = sget(idx);
+                    let livex = sxget(idx);
+                    let pending = nget(base + 1u + word);
+                    let mask = nget(nba_mask_base(base) + word);
+                    let px = nxget(base + 1u + word);
+                    let mx = nxget(nba_mask_base(base) + word);
+                    sset_pair(
+                        idx,
+                        (live & ~mask) | (pending & mask),
+                        (livex & ~mx) | (px & mx),
+                    );
+                }
+            } else {
+                let live = sget(off);
+                let livex = sxget(off);
+                let pending = nget(base + 1u);
+                let mask = nget(nba_mask_base(base));
+                let px = nxget(base + 1u);
+                let mx = nxget(nba_mask_base(base));
+                sset_pair(off, (live & ~mask) | (pending & mask), (livex & ~mx) | (px & mx));
+            }
         }
     }
-    // Commit the parallel unknown-mask queue on the four-state path. Wide
-    // signal/RAM bank masks are not mirrored yet (see Phase 2 notes); narrow
-    // signal and packed-cell masks commit alongside their value twins.
+    // Packed-RAM X/Z masks still commit in a second pass (rare entries only).
     if (four() != 0u) {
         for (var i: u32 = 0u; i < nba_len; i = i + 1u) {
             let base = i * ew;
             let sig = nxget(base);
-            if (sig & PACKED_FLAG) != 0u {
-                let seg = ((sig & ~PACKED_FLAG) >> 24u) & PACKED_SEG_MASK;
-                let slot = sig & PACKED_SLOT_MASK;
-                let mw = mem_words(seg);
-                let cell = mem_cell(seg, slot);
-                for (var word: u32 = 0u; word < mw; word = word + 1u) {
-                    let idx = cell + word;
-                    let live = mram_read(idx);
-                    let pending = nxget(base + 1u + word);
-                    let mask = nxget(nba_mask_base(base) + word);
-                    let merged = (live & ~mask) | (pending & mask);
-                    if (merged != live) {
-                        mram_write(idx, merged);
-                    }
-                }
+            if (sig & PACKED_FLAG) == 0u {
                 continue;
             }
-            if (P.reg_words == 0u) {
-                let off = sig_off(sig);
-                let live = sxget(off);
-                let pending = nxget(base + 1u);
-                let mask = nxget(nba_mask_base(base));
-                sxset(off, (live & ~mask) | (pending & mask));
-            } else {
-                let off = sig_off(sig);
-                let sw = sig_w(sig);
-                for (var word: u32 = 0u; word < sw; word = word + 1u) {
-                    let live = sxget(off + word);
-                    let pending = nxget(base + 1u + word);
-                    let mask = nxget(nba_mask_base(base) + word);
-                    sxset(off + word, (live & ~mask) | (pending & mask));
+            let seg = ((sig & ~PACKED_FLAG) >> 24u) & PACKED_SEG_MASK;
+            let slot = sig & PACKED_SLOT_MASK;
+            let mw = mem_words(seg);
+            let cell = mem_cell(seg, slot);
+            for (var word: u32 = 0u; word < mw; word = word + 1u) {
+                let idx = cell + word;
+                let live = mram_read(idx);
+                let pending = nxget(base + 1u + word);
+                let mask = nxget(nba_mask_base(base) + word);
+                let merged = (live & ~mask) | (pending & mask);
+                if (merged != live) {
+                    mram_write(idx, merged);
                 }
             }
         }
@@ -1227,19 +1321,28 @@ fn wput_s(sig: u32, bit: u32, val: u32, live: u32) {
     if (bi == 0u) {
         let old = sget(off + wi);
         let nv = (old & ~vmask) | v;
-        sset(off + wi, nv);
-        if (nv != old) { changed = 1u; }
+        if (nv != old) {
+            snap_touch(off + wi, old, sxget(off + wi));
+            sigs[lidx(off + wi)] = nv;
+            changed = 1u;
+        }
     } else {
         let rem = 32u - bi;
         let old0 = sget(off + wi);
         let nv0 = (old0 & ~(vmask << bi)) | (v << bi);
-        sset(off + wi, nv0);
-        if (nv0 != old0) { changed = 1u; }
+        if (nv0 != old0) {
+            snap_touch(off + wi, old0, sxget(off + wi));
+            sigs[lidx(off + wi)] = nv0;
+            changed = 1u;
+        }
         if (wi + 1u < sig_w(sig)) {
             let old1 = sget(off + wi + 1u);
             let nv1 = (old1 & ~(vmask >> rem)) | (v >> rem);
-            sset(off + wi + 1u, nv1);
-            if (nv1 != old1) { changed = 1u; }
+            if (nv1 != old1) {
+                snap_touch(off + wi + 1u, old1, sxget(off + wi + 1u));
+                sigs[lidx(off + wi + 1u)] = nv1;
+                changed = 1u;
+            }
         }
     }
 }
@@ -1253,19 +1356,28 @@ fn wput_s_x(sig: u32, bit: u32, val: u32, live: u32) {
     if (bi == 0u) {
         let old = sxget(off + wi);
         let nv = (old & ~vmask) | v;
-        sxset(off + wi, nv);
-        if (nv != old) { changed = 1u; }
+        if (nv != old) {
+            snap_touch(off + wi, sget(off + wi), old);
+            sigs_xz[lidx(off + wi)] = nv;
+            changed = 1u;
+        }
     } else {
         let rem = 32u - bi;
         let old0 = sxget(off + wi);
         let nv0 = (old0 & ~(vmask << bi)) | (v << bi);
-        sxset(off + wi, nv0);
-        if (nv0 != old0) { changed = 1u; }
+        if (nv0 != old0) {
+            snap_touch(off + wi, sget(off + wi), old0);
+            sigs_xz[lidx(off + wi)] = nv0;
+            changed = 1u;
+        }
         if (wi + 1u < sig_w(sig)) {
             let old1 = sxget(off + wi + 1u);
             let nv1 = (old1 & ~(vmask >> rem)) | (v >> rem);
-            sxset(off + wi + 1u, nv1);
-            if (nv1 != old1) { changed = 1u; }
+            if (nv1 != old1) {
+                snap_touch(off + wi + 1u, sget(off + wi + 1u), old1);
+                sigs_xz[lidx(off + wi + 1u)] = nv1;
+                changed = 1u;
+            }
         }
     }
 }
@@ -1311,19 +1423,19 @@ fn wshl_wide(r: u32, bits: u32) {
     }
     let wi = bits / 32u;
     let bi = bits % 32u;
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
-        oldw[word] = wget(r, word);
-    }
-    for (var i: u32 = 0u; i < P.reg_words; i = i + 1u) {
+    // Descending in place: word i only reads i-wi and i-wi-1 (both not yet
+    // overwritten), so no private scratch image is needed.
+    for (var idx: u32 = 0u; idx < P.reg_words; idx = idx + 1u) {
+        let i = P.reg_words - 1u - idx;
         var v: u32 = 0u;
         if (i >= wi) {
-            let src = oldw[i - wi];
+            let src = wget(r, i - wi);
             if (bi == 0u) {
                 v = src;
             } else {
                 v = src << bi;
                 if (i > wi) {
-                    v = v | (oldw[i - wi - 1u] >> (32u - bi));
+                    v = v | (wget(r, i - wi - 1u) >> (32u - bi));
                 }
             }
         }
@@ -1337,16 +1449,13 @@ fn wshr_wide(r: u32, bits: u32) {
     }
     let wi = bits / 32u;
     let bi = bits % 32u;
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
-        oldw[word] = wget(r, word);
-    }
     for (var i: u32 = 0u; i < P.reg_words; i = i + 1u) {
         let src = i + wi;
         var v: u32 = 0u;
         if (src < P.reg_words) {
-            v = oldw[src] >> bi;
+            v = wget(r, src) >> bi;
             if (bi > 0u && src + 1u < P.reg_words) {
-                v = v | (oldw[src + 1u] << (32u - bi));
+                v = v | (wget(r, src + 1u) << (32u - bi));
             }
         }
         wset(r, i, v);
@@ -1359,19 +1468,17 @@ fn wshl_wide_x(r: u32, bits: u32) {
     }
     let wi = bits / 32u;
     let bi = bits % 32u;
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
-        oldx[word] = wxget(r, word);
-    }
-    for (var i: u32 = 0u; i < P.reg_words; i = i + 1u) {
+    for (var idx: u32 = 0u; idx < P.reg_words; idx = idx + 1u) {
+        let i = P.reg_words - 1u - idx;
         var v: u32 = 0u;
         if (i >= wi) {
-            let src = oldx[i - wi];
+            let src = wxget(r, i - wi);
             if (bi == 0u) {
                 v = src;
             } else {
                 v = src << bi;
                 if (i > wi) {
-                    v = v | (oldx[i - wi - 1u] >> (32u - bi));
+                    v = v | (wxget(r, i - wi - 1u) >> (32u - bi));
                 }
             }
         }
@@ -1385,16 +1492,13 @@ fn wshr_wide_x(r: u32, bits: u32) {
     }
     let wi = bits / 32u;
     let bi = bits % 32u;
-    for (var word: u32 = 0u; word < P.reg_words; word = word + 1u) {
-        oldx[word] = wxget(r, word);
-    }
     for (var i: u32 = 0u; i < P.reg_words; i = i + 1u) {
         let src = i + wi;
         var v: u32 = 0u;
         if (src < P.reg_words) {
-            v = oldx[src] >> bi;
+            v = wxget(r, src) >> bi;
             if (bi > 0u && src + 1u < P.reg_words) {
-                v = v | (oldx[src + 1u] << (32u - bi));
+                v = v | (wxget(r, src + 1u) << (32u - bi));
             }
         }
         wxset(r, i, v);
@@ -1660,6 +1764,8 @@ fn run_block(bi: u32) -> u32 {
     let len = blocks[base + 1u];
     var p: u32 = 0u;
     var guard: u32 = 0u;
+    var i0 = insns[start * 2u];
+    var i1 = insns[start * 2u + 1u];
     loop {
         if (p >= len) {
             break;
@@ -1669,9 +1775,17 @@ fn run_block(bi: u32) -> u32 {
             fault_pc = p;
             return ST_DIVERGED;
         }
-        let ip = (start + p) * 2u;
-        let i0 = insns[ip];
-        let i1 = insns[ip + 1u];
+        // Prefetch the next sequential instruction before the switch: its
+        // loads are independent of this instruction's stores, so they can be
+        // in flight while the current op executes (branch targets reload).
+        let nextp = p + 1u;
+        var n0 = vec4<u32>(0u);
+        var n1 = vec4<u32>(0u);
+        if (nextp < len) {
+            let nip = (start + nextp) * 2u;
+            n0 = insns[nip];
+            n1 = insns[nip + 1u];
+        }
         let op = i0.x;
         let f0 = i0.y;
         let f1 = i0.z;
@@ -1680,7 +1794,7 @@ fn run_block(bi: u32) -> u32 {
         let f4 = i1.y;
         let f5 = i1.z;
         let f6 = i1.w;
-        var np = p + 1u;
+        var np = nextp;
         switch op {
             case OP_HALT: {
                 return ST_OK;
@@ -1705,8 +1819,7 @@ fn run_block(bi: u32) -> u32 {
             case OP_CONSTSTORE: {
                 rset(f0, f1);
                 rxset(f0, 0u);
-                store_sig(f2, f1, f3);
-                sxset(sig_off(f2), 0u);
+                store_sig_pair(f2, f1, 0u, f3);
             }
             case OP_SIGSTORE: {
                 let off = sig_off(f1);
@@ -1714,8 +1827,7 @@ fn run_block(bi: u32) -> u32 {
                 let ax = sxget(off);
                 rset(f0, v);
                 rxset(f0, ax);
-                store_sig(f2, v, f3);
-                sxset(sig_off(f2), ax & f3);
+                store_sig_pair(f2, v, ax, f3);
             }
             case OP_LOADSIGBRNZ: {
                 let off = sig_off(f1);
@@ -2113,10 +2225,8 @@ fn run_block(bi: u32) -> u32 {
                 }
             }
             case OP_STORE: {
-                let off = sig_off(f0);
                 let ax = rxget(f1);
-                store_sig(f0, rget(f1), f2);
-                sxset(off, ax & f2);
+                store_sig_pair(f0, rget(f1), ax, f2);
             }
             case OP_STORENBA: {
                 let src = rget(f1);
@@ -2129,17 +2239,25 @@ fn run_block(bi: u32) -> u32 {
                 push_nba(f0, f1, mask_of(f2));
             }
             case OP_RANGESTORE: {
-                let cur = sget(sig_off(f0));
+                let so = sig_off(f0);
+                let cur = sigs[lidx(so)];
                 let w = f1 - f2 + 1u;
                 let wm = mask_of(w);
                 let field = (rget(f3) & wm) << f2;
                 let lowmask = wm << f2;
-                store_sig(f0, (cur & ~lowmask) | field, 0xFFFFFFFFu);
+                var xcur = 0u;
+                var xfield = 0u;
                 if (four() != 0u) {
-                    let xcur = sxget(sig_off(f0));
-                    let xfield = (rxget(f3) & wm) << f2;
-                    store_sig_xz(f0, (xcur & ~lowmask) | xfield, 0xFFFFFFFFu);
+                    xcur = sigs_xz[lidx(so)];
+                    xfield = (rxget(f3) & wm) << f2;
                 }
+                sset_pair_old(
+                    so,
+                    cur,
+                    xcur,
+                    (cur & ~lowmask) | field,
+                    (xcur & ~lowmask) | xfield,
+                );
             }
             case OP_RANGESTORENBA: {
                 let w = f1 - f2 + 1u;
@@ -2317,13 +2435,7 @@ fn run_block(bi: u32) -> u32 {
                 let off = sig_off(f0);
                 let sw = sig_w(f0);
                 for (var word: u32 = 0u; word < sw; word = word + 1u) {
-                    let idx = off + word;
-                    let v = wget(f1, word);
-                    if (sget(idx) != v) {
-                        sset(idx, v);
-                        changed = 1u;
-                    }
-                    sxset(idx, wxget(f1, word));
+                    sset_pair(off + word, wget(f1, word), wxget(f1, word));
                 }
             }
             case OP_WSTORENBA: {
@@ -2635,7 +2747,7 @@ fn run_block(bi: u32) -> u32 {
                 // f1 == 0xFFFFFFFF is a whole-value truthiness test.
                 var v: u32;
                 if (f1 == 0xFFFFFFFFu) {
-                    let words = sig_meta[f0 * 2u + 1u];
+                    let words = sig_w(f0);
                     let off = sig_off(f0);
                     v = 0u;
                     for (var word: u32 = 0u; word < words; word = word + 1u) {
@@ -2795,8 +2907,7 @@ fn run_block(bi: u32) -> u32 {
                             let live = mxget(r.seg, r.slot);
                             mxset(r.seg, r.slot, (live & ~mask) | (rxget(f2) & mask));
                         } else {
-                            store_sig(r.sig, rget(f2), mask);
-                            store_sig_xz(r.sig, rxget(f2), mask);
+                            store_sig_pair(r.sig, rget(f2), rxget(f2), mask);
                         }
                     }
                 }
@@ -2857,12 +2968,7 @@ fn run_block(bi: u32) -> u32 {
                             let off = sig_off(r.sig);
                             let sw = sig_w(r.sig);
                             for (var word: u32 = 0u; word < sw; word = word + 1u) {
-                                let v = wget(f2, word);
-                                if (sget(off + word) != v) {
-                                    sset(off + word, v);
-                                    changed = 1u;
-                                }
-                                sxset(off + word, wxget(f2, word));
+                                sset_pair(off + word, wget(f2, word), wxget(f2, word));
                             }
                         }
                     }
@@ -2975,6 +3081,14 @@ fn run_block(bi: u32) -> u32 {
         if (ram_over != 0u) {
             fault_pc = p;
             return ST_RAM_OVERFLOW;
+        }
+        if (np == nextp) {
+            i0 = n0;
+            i1 = n1;
+        } else {
+            let nip = (start + np) * 2u;
+            i0 = insns[nip];
+            i1 = insns[nip + 1u];
         }
         p = np;
     }
@@ -3112,9 +3226,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Pre-settle writes (pokes, clocked blocks, NBA commit) already
             // populated the dirty bitmap + sparse list via mark_dirty. Clear
             // only the snapshot-touched bitmap so it cannot leak into pass 0.
-            for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
-                prune_dirty[lidx(2u * P.dirty_words + w)] = 0u;
-            }
+            wf_in_settle = 1u;
             var has_cyc = 0u;
             let cyc_words = (P.n_blocks + 31u) / 32u;
             for (var w: u32 = 0u; w < cyc_words; w = w + 1u) {
@@ -3133,7 +3245,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     prune_dirty[lidx(P.d_layer_len + l)] = 0u;
                 }
                 if (first) {
-                    for (var li: u32 = tables[P.t_layer_off]; li < tables[P.t_layer_off + acyc_end]; li = li + 1u) {
+                    for (var li: u32 = tables[P.t_layer_off]; li < tables[P.t_layer_off + P.max_comb_layer]; li = li + 1u) {
                         wf_push_block(tables[P.t_layer_blocks + li]);
                     }
                 }
@@ -3159,25 +3271,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                 }
                 if (status != ST_OK) { break; }
+                // Deliver events produced by the last acyclic layer (and by
+                // pre-settle writes) to the cycle layer's active list.
+                cursor = wf_drain_events(cursor);
                 var outer_net = snap_net();
                 if (has_cyc != 0u) {
-                    let clo = tables[P.t_layer_off + acyc_end];
-                    let chi = tables[P.t_layer_off + acyc_end + 1u];
+                    // Cycle members are event-driven like acyclic blocks: only
+                    // blocks whose read words went dirty run. Each pass reruns
+                    // the active list until the plane nets unchanged; wake-ups
+                    // produced by cycle writes are appended between passes.
                     var inner = 0u;
                     loop {
                         inner = inner + 1u;
                         if (inner > P.max_settle) { break; }
-                        for (var li: u32 = clo; li < chi; li = li + 1u) {
-                            let rc = run_block(tables[P.t_layer_blocks + li]);
-                            if (rc != ST_OK) {
-                                status = rc;
-                                fault = fault_pc;
-                                cycles = fault_cycle;
-                                break;
-                            }
+                        let rc = wf_run_layer(acyc_end);
+                        if (rc != ST_OK) {
+                            status = rc;
+                            fault = fault_pc;
+                            cycles = fault_cycle;
+                            break;
                         }
-                        if (status != ST_OK) { break; }
-                        if (snap_net() == 0u) { break; }
+                        let net = snap_net();
+                        cursor = wf_drain_events(cursor);
+                        if (net == 0u) { break; }
                         outer_net = 1u;
                     }
                     if (status != ST_OK) { break; }
@@ -3195,7 +3311,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // dirty-word list and per-layer active block lists are bounded by
             // their lengths, so clearing all ~10k words of dirty_stride per
             // cycle was pure overhead.
-            for (var w: u32 = 0u; w < 2u * P.dirty_words; w = w + 1u) {
+            for (var w: u32 = 0u; w < P.dirty_words; w = w + 1u) {
                 prune_dirty[lidx(w)] = 0u;
             }
             prune_dirty[lidx(P.d_dirty_len)] = 0u;
@@ -3205,6 +3321,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             for (var l: u32 = 0u; l < P.max_comb_layer; l = l + 1u) {
                 prune_dirty[lidx(P.d_layer_len + l)] = 0u;
             }
+            wf_in_settle = 0u;
 
         } else {
         // Layered settle: n_comb > 0 runs comb blocks in topological order
@@ -3219,6 +3336,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // the pass, so intermediate stores cannot fake progress.
             for (var i: u32 = 0u; i < P.sig_stride; i = i + 1u) {
                 settle_shadow[lidx(i)] = sigs[lidx(i)];
+                if (four() != 0u) {
+                    settle_shadow[lidx(P.sig_stride + i)] = sigs_xz[lidx(i)];
+                }
             }
             for (var idx: u32 = 0u; idx < n_comb_eff; idx = idx + 1u) {
                 let k = select(P.n_clocked + idx, settle_order[idx], P.n_comb != 0u);
@@ -3240,6 +3360,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (settle_shadow[lidx(i)] != sigs[lidx(i)]) {
                     changed = 1u;
                     break;
+                }
+                if (four() != 0u) {
+                    if (settle_shadow[lidx(P.sig_stride + i)] != sigs_xz[lidx(i)]) {
+                        changed = 1u;
+                        break;
+                    }
                 }
             }
             if (changed == 0u) {

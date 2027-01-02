@@ -1618,3 +1618,74 @@ GPU batch timing): 1.38 ms / 4.80 ms.
 | GPU 256 lanes | 390.14 ms | 1,312,337 | 5.3x | 1.4x |
 | GPU 1024 lanes | 403.81 ms | 5,071,715 | 20.4x | 5.5x |
 | GPU 4096 lanes | 523.49 ms | 15,648,921 | 62.8x | 17.1x |
+
+### 2.4.19 Four-state pruning, cycle-layer gating, and the frozen-benchmark finding
+
+Optimizations landed in this round (kernel + driver + layer):
+
+- **Wavefront pruning enabled for four-state programs.** The wavefront
+  scheduler was previously forced off whenever `Program::four_state` was set.
+  Net-change snapshots (`settle_shadow`) now cover both the value plane and
+  the X/Z mask plane (second shadow plane at `sig_stride` in Memory; existing
+  `snap_x` half in Private), and `sset`/`sxset` both snapshot pre-pass values
+  through one `snap_touch`. Ibex's four-state legacy path (~17.5 ms/cycle
+  single lane) dropped to ~5 ms/cycle.
+- **Event-driven cycle layer.** Cycle-layer members (SCC/self-loop comb
+  blocks) now enter the same active-block lists as acyclic layers instead of
+  running unconditionally every pass; the inner fixed-point loop iterates only
+  the active list while `snap_net` reports a net change.
+- **Memory register/path cleanups.** `run_block` prefetches the next sequential
+  instruction before the opcode switch; the cycle-end dirty clear covers only
+  the dirty bitmap; `store_sig`/`store_sig_xz`/`wput_s` no longer load the old
+  word twice, and value+X/Z stores share one `sset_pair_old` dirty touch.
+  Signal operands are pre-resolved by the driver into packed
+  `tag|offset|words<<21` references (fallback to `sig_meta` for raw ids and
+  element descriptors), removing the dependent metadata load from signal ops.
+- **Per-thread stack shrink.** The Memory kernel previously declared
+  `R: array<u32, num_regs>` (621 words on Ibex) and `oldw/oldx` scratch arrays
+  even when the private-register path was disabled. `R` is now specialized to
+  one word when disabled and the wide-shift helpers shift in place.
+- **Layer dynamic-read refinement.** `SigRangeDyn` and signal-backed
+  `ElemLoad/WElemLoad/NbaFromElem/WNbaFromElem` blocks add their descriptor
+  signal range to the static read set instead of always running; packed-RAM
+  targets stay always-active. Ibex `dynamic_reads` 13 -> 2.
+
+Measured on the previously used bench workload (before the clock fix below),
+release Ibex hello, Memory placement, 300-cycle probes:
+
+| step | 4096 lanes | 8192 lanes | 16384 lanes |
+|---|---|---|---|
+| session start (4-state prune disabled) | 0.14 M | 0.21 M | 0.15 M |
+| + 4-state wavefront pruning | 0.50 M | 0.70 M | 0.50 M |
+| + cycle-layer event gating | 0.78 M | 1.12 M | 0.76 M |
+| + stack shrink / path cleanups | 0.87 M | **1.27 M** | **0.89 M** |
+
+**Critical finding: the GPU Ibex bench was frozen at time zero.** Ibex's
+`always_ff @(posedge clk or negedge rst_ni)` blocks made the program
+`event_mode`, but the device kernel only fires blocks on a measured clock edge
+and the testbench clock/reset come from non-synthesizable `initial` processes
+(`#1` clock loop, `#8` reset release) that GPU extraction does not execute.
+The device and refcpu therefore stayed in reset: at 300 GPU cycles the state
+matched CPU at 0 ns (139 word diffs) and differed from CPU at 600 ns (599
+diffs), and clocked blocks ran ~0.1 times/cycle.
+
+Fixes: (1) `gpu_design` detects designs whose clocked blocks are all driven by
+externally driven, combinationally derived clocks (no clock written by a
+clocked block) and clears their edge/reset event words so one device cycle
+models one clock period; `Program::event_mode` ignores `edge == 0` entries.
+(2) `ibex_bench` injects a single scheduled `Command::Poke` that releases
+`rst_sys_n` at `XEZIM_RST_CYCLE` (default 4), passed to both GPU and refcpu.
+
+With the fix, Ibex genuinely executes: refcpu `clk_exec=669`, `ac_exec=5507`,
+`cyc_exec=14559` dynamic instructions/cycle (~20.7k total, 1100 block runs);
+single-lane GPU ~22 ms/cycle (refcpu ~4.7 ms/cycle), and 4096 lanes reach
+~0.14 M lane-cycles/s over a 30-cycle run (still startup-dominated; reset
+release at cycle 4). GPU and refcpu agree word-for-word (0 value/XZ diffs at
+60 cycles), and the device stops following real state changes. Remaining
+CPU mismatch at 60 cycles is 232 words rooted at `u_bus.rst_ni` staying 0
+while the other reset ports release (hierarchical port alias gap to fix);
+once that is closed, real Ibex throughput (`~0.1-0.2 M lane-cycles/s`) is
+~10x below the 2 M target and would need a different optimization tier
+(block code generation / cycle-layer false-SCC elimination).
+
+Library unit tests: 295/295 pass.
